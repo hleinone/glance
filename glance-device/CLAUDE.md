@@ -4,7 +4,7 @@ Arduino firmware for the reTerminal E1001, built with PlatformIO (`src/main.cpp`
 
 ## Building and flashing
 
-mise tasks here: `mise run build`, `mise run upload` (reTerminal on USB-C; it works while the device sleeps, since the USB bridge resets it into the bootloader) and `mise run monitor`. `mise install` sets up Python, `uv` and PlatformIO. Wi-Fi and the server's URL are in `include/secrets.h` (git-ignored; its template is beside it). Use the server's IP there: resolving a `.local` name costs time awake.
+mise tasks here: `mise run build`, `mise run upload` (reTerminal on USB-C; it works while the device sleeps, since the USB bridge resets it into the bootloader) and `mise run monitor`. `mise install` sets up Python, `uv` and PlatformIO. Wi-Fi and the server's URL are in `include/secrets.h` (git-ignored; its template is beside it). Give the server there by its `.local` name, unless the router keeps its IP address fixed: an address that changes (a router handing out leases afresh after a power cut, say) leaves the device asking the wrong one until it is flashed again. The lookup cost too little to see: fetching the image by name took 210 ms, against 0.2 s by IP (one wake, 2026-12-01). The firmware's framework resolves `.local` names itself (`CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES`), so the URL is all that changes.
 
 - `platformio.ini` pins the platform (`espressif32@8.0.0`), Seeed_GFX by commit, and the serial port pattern (`/dev/cu.usbserial-*`, the CH340 bridge; without it PlatformIO picked another port).
 - Opening the serial port resets the device, so a log starts with "power on / reset". Log everything, not only our `[...]` lines, or crash reports are hidden.

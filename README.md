@@ -178,8 +178,9 @@ there is) running Raspberry Pi OS 13. It needs:
 - Python 3.11 or newer, which Raspberry Pi OS 12 has. It has only been run on
   Raspberry Pi OS 13 (Python 3.13, Pillow 11), though: on an older release
   neither the drawing nor the sandboxed service has been tried.
-- A fixed address: reserve one for it in your router's DHCP settings. The
-  device is given the server's IP address, not its name.
+- A name on the home network: the device finds the server by its `.local`
+  name (`raspberrypi.local` unless you renamed the Pi), so its IP address can
+  change without breaking anything.
 - SSH key login from your machine (`ssh-copy-id pi@raspberrypi.local`): the
   deploy connects several times and would ask for the password each time.
 
@@ -203,7 +204,7 @@ mise run deploy   # runs the tests first, then copies and (re)starts the service
 
 The server then runs as a sandboxed systemd user service on port 8080 and
 starts at boot. Its log: `journalctl --user-unit glance -f` on the Pi. Open
-`http://SERVER-IP:8080/` in a browser to see the dashboard before setting up
+`http://raspberrypi.local:8080/` in a browser to see the dashboard before setting up
 the device.
 
 ### Device
@@ -211,7 +212,8 @@ the device.
 The firmware replaces the reTerminal's stock SenseCraft firmware (Seeed's web
 flasher can restore it). Copy `glance-device/include/secrets.h.example` to
 `glance-device/include/secrets.h` and fill in your 2.4 GHz Wi-Fi and the
-server's IP address (`http://SERVER-IP:8080/glance.g2`). `platformio.ini`
+server's address (`http://raspberrypi.local:8080/glance.g2`; its IP address
+only if your router keeps it fixed). `platformio.ini`
 expects the reTerminal's serial port under its macOS name; on Linux or Windows
 change `upload_port` and `monitor_port` there as its comment says (on Linux
 your user also needs access to serial ports, usually the `dialout` group).
