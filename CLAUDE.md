@@ -39,7 +39,7 @@ How this project is worked on. The folders' files have the specifics; these hold
 
 A home network: the server has no login and speaks plain HTTP, by choice (its client is a deep-sleeping ESP32, and the dashboard holds nothing worse than which stops are near home and when the household is up). It must not be reachable from the internet. The measures taken within that are listed in `glance-server/CLAUDE.md` (Security measures); keep them when changing the code around them.
 
-Accepted, not fixed: anyone on the home network can view the dashboard, send a false battery level or a refresh (by adding the client header) or keep the service's threads busy; something answering at the server's address could feed the device its own image; the Wi-Fi password can be read from the device's flash over USB (flash encryption burns eFuses for good). Fixing those needs a shared secret or TLS on both sides, left out to keep the firmware trivial. A guest or IoT network for the device is the answer if it matters.
+Accepted, not fixed: anyone on the home network can view the dashboard, send a false battery level or a refresh (by adding the client header) or keep the service's threads busy; something answering at the server's address or for its `.local` name could feed the device its own image; the Wi-Fi password can be read from the device's flash over USB (flash encryption burns eFuses for good). Fixing those needs a shared secret or TLS on both sides, left out to keep the firmware trivial. A guest or IoT network for the device is the answer if it matters.
 
 ## Where it stands (2026-11-19)
 
