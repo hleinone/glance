@@ -180,10 +180,11 @@ there is) running Raspberry Pi OS 13. It needs:
   neither the drawing nor the sandboxed service has been tried.
 - A name on the home network: the device finds the server by its `.local`
   name (`raspberrypi.local` unless you renamed the Pi), so it should still
-  find the server if the server's IP address changes (not yet tried). That
-  works only with the device and the server on the same network; across
-  networks, reserve a fixed IP address for the server in your router and
-  give the device that.
+  find the server if the server's IP address changes (not yet tried). Give
+  the Pi a name no other machine on your network has: a second Pi left at
+  the default name competes for it. The name usually works only with the
+  device and the server on the same network; across networks, reserve a
+  fixed IP address for the server in your router and give the device that.
 - SSH key login from your machine (`ssh-copy-id pi@raspberrypi.local`): the
   deploy connects several times and would ask for the password each time.
 
@@ -249,7 +250,8 @@ Glance is made for a home network you trust, and should stay there:
 - Your Wi-Fi password is stored in the device's firmware, where someone with
   the device and a USB cable could read it. If that worries you, put the
   device on a guest or IoT network that can reach the server, and give it
-  the server's fixed IP address: the `.local` name isn't found from there.
+  the server's fixed IP address: the `.local` name usually isn't found from
+  there.
 - `config.local.toml` and `secrets.h` hold your key and password: they are
   git-ignored; keep them readable only by you (`chmod 600`).
 
