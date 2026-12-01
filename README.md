@@ -178,8 +178,15 @@ there is) running Raspberry Pi OS 13. It needs:
 - Python 3.11 or newer, which Raspberry Pi OS 12 has. It has only been run on
   Raspberry Pi OS 13 (Python 3.13, Pillow 11), though: on an older release
   neither the drawing nor the sandboxed service has been tried.
-- A fixed address: reserve one for it in your router's DHCP settings. The
-  device is given the server's IP address, not its name.
+- A name on the home network: the device finds the server by its `.local`
+  name (`raspberrypi.local` unless you renamed the Pi), so it should still
+  find the server if the server's IP address changes (not yet tried). Give
+  the Pi a name no other machine on your network has (`sudo raspi-config`,
+  System Options, Hostname): a second Pi left at the default name competes
+  for it. The examples below use `raspberrypi.local`; put your Pi's name in
+  its place. The name usually works only with the device and the server on
+  the same network; across networks, reserve a fixed IP address for the
+  server in your router and give the device that.
 - SSH key login from your machine (`ssh-copy-id pi@raspberrypi.local`): the
   deploy connects several times and would ask for the password each time.
 
@@ -203,18 +210,19 @@ mise run deploy   # runs the tests first, then copies and (re)starts the service
 
 The server then runs as a sandboxed systemd user service on port 8080 and
 starts at boot. Its log: `journalctl --user-unit glance -f` on the Pi. Open
-`http://SERVER-IP:8080/` in a browser to see the dashboard before setting up
-the device.
+`http://raspberrypi.local:8080/` in a browser to see the dashboard before
+setting up the device.
 
 ### Device
 
 The firmware replaces the reTerminal's stock SenseCraft firmware (Seeed's web
 flasher can restore it). Copy `glance-device/include/secrets.h.example` to
 `glance-device/include/secrets.h` and fill in your 2.4 GHz Wi-Fi and the
-server's IP address (`http://SERVER-IP:8080/glance.g2`). `platformio.ini`
-expects the reTerminal's serial port under its macOS name; on Linux or Windows
-change `upload_port` and `monitor_port` there as its comment says (on Linux
-your user also needs access to serial ports, usually the `dialout` group).
+server's address (`http://raspberrypi.local:8080/glance.g2`; its IP address
+only if your router keeps it fixed). `platformio.ini` expects the
+reTerminal's serial port under its macOS name; on Linux or Windows change
+`upload_port` and `monitor_port` there as its comment says (on Linux your
+user also needs access to serial ports, usually the `dialout` group).
 Then, with the reTerminal on USB-C:
 
 ```bash
@@ -243,7 +251,9 @@ Glance is made for a home network you trust, and should stay there:
   its cache, nothing else in your home directory.
 - Your Wi-Fi password is stored in the device's firmware, where someone with
   the device and a USB cable could read it. If that worries you, put the
-  device on a guest or IoT network that can reach the server.
+  device on a guest or IoT network that can reach the server, and give it
+  the server's fixed IP address: the `.local` name usually isn't found from
+  there.
 - `config.local.toml` and `secrets.h` hold your key and password: they are
   git-ignored; keep them readable only by you (`chmod 600`).
 
