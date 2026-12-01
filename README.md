@@ -181,10 +181,12 @@ there is) running Raspberry Pi OS 13. It needs:
 - A name on the home network: the device finds the server by its `.local`
   name (`raspberrypi.local` unless you renamed the Pi), so it should still
   find the server if the server's IP address changes (not yet tried). Give
-  the Pi a name no other machine on your network has: a second Pi left at
-  the default name competes for it. The name usually works only with the
-  device and the server on the same network; across networks, reserve a
-  fixed IP address for the server in your router and give the device that.
+  the Pi a name no other machine on your network has (`sudo raspi-config`,
+  System Options, Hostname): a second Pi left at the default name competes
+  for it. The examples below use `raspberrypi.local`; put your Pi's name in
+  its place. The name usually works only with the device and the server on
+  the same network; across networks, reserve a fixed IP address for the
+  server in your router and give the device that.
 - SSH key login from your machine (`ssh-copy-id pi@raspberrypi.local`): the
   deploy connects several times and would ask for the password each time.
 
