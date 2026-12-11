@@ -4,6 +4,10 @@ Arduino firmware for the reTerminal E1001, built with PlatformIO (`src/main.cpp`
 
 ## Building and flashing
 
+Users get the prebuilt firmware from a release through `../install.sh`, which flashes it with esptool (downloaded for the run) as one image at 0x0 (bootloader, partition table, `boot_app0` and the app, merged by `.github/workflows/release.yml`) together with the settings below.
+
+**Settings** (2026-12-11): Wi-Fi and the server's URL come from `include/secrets.h` when the build has one (it wins), otherwise from the `glance` data partition (`partitions.csv`: default_8MB's layout with 4 KB at 0x670000 taken from the start of the unused spiffs, every offset written out because `install.sh` reads the offset from that file). `install.sh` writes it as text: `glance-settings 1`, then `ssid=`, `password=`, `url=` lines and `end`, ending in a NUL. `load_settings()` reads 1 KB at every wake (well under a millisecond), wants the first line, the `end` line, an SSID and an `http://` URL; without them it logs and sleeps an hour (or until a press) with neither the panel nor the radio on. The installer refuses an SSID over 32 bytes, a password not of 8–63 characters (or empty, for an open network), and newlines can't be typed into it.
+
 mise tasks here: `mise run build`, `mise run upload` (reTerminal on USB-C; it works while the device sleeps, since the USB bridge resets it into the bootloader) and `mise run monitor`. `mise install` sets up Python, `uv` and PlatformIO. Wi-Fi and the server's URL are in `include/secrets.h` (git-ignored; its template is beside it). Give the server there by its `.local` name, unless the router keeps its IP address fixed: an address that changes (a router handing out leases afresh after a power cut, say) leaves the device asking the wrong one until it is flashed again. A lookup that is answered costs little: fetching the image by name took 210 ms, against 0.2 s by IP (one wake, 2026-12-01, so not a measure of its spread). One nobody answers costs more (below). A `.local` name is usually found only on the device's own network (unless the router passes it between networks), so a device on a guest or IoT network apart from the server needs the server's fixed IP. The name has to be the server's alone: a second machine with the same one (a second Pi left at the default `raspberrypi`) competes for it, and which wins can change at each start. The firmware's framework resolves `.local` names itself (`CONFIG_LWIP_DNS_SUPPORT_MDNS_QUERIES`), so the URL is all that changes.
 
 - `platformio.ini` pins the platform (`espressif32@8.0.0`), Seeed_GFX by commit, and the serial port pattern (`/dev/cu.usbserial-*`, the CH340 bridge; without it PlatformIO picked another port).
@@ -66,6 +70,8 @@ Partial refresh works only in 1-bit mode (`deinitGrayMode()`). `push_mark()` run
 - To try these paths again after a change: a throwaway server that answers as needed (on the server's port with the real service stopped, or anywhere else with a test build whose `GLANCE_URL` points at it, which leaves the real service running), slow headers for the awake limit, `204` with a short or a too-long `X-Glance-Sleep`, `X-Glance-Deck-Size: 1`; nothing listening, for a press whose first attempt fails; and a test build with the threshold raised for the empty battery. Watch the serial log on USB.
 
 ## Not yet tried on the device
+
+- The settings partition and the prebuilt firmware: neither built nor run yet beyond the CI build. `install.sh`'s flashing was run only against a stand-in esptool: the merged image written at 0x0 with the settings beside it, the device then reading them, and a device with no settings sleeping an hour.
 
 - The server given by its `.local` name, after the server's IP address changes: the device should find it at the new address on its next wake.
 - A `.local` name nobody answers (the server off): how long the lookup holds the device awake.

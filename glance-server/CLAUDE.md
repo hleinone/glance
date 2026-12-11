@@ -12,6 +12,7 @@ mise run test
 mise run serve                   # http://localhost:8080/, with a preview that behaves like the device
 mise run render                  # one image to glance.png (-- --screen NAME, --offline, --lang fi)
 mise run stops Pasila            # find stop codes
+python -m glance setup           # write config.local.toml by asking (--reconfigure)
 mise run deploy                  # the tests, then deploy to $GLANCE_PI (set in mise.local.toml)
 mise run screenshot              # ../docs/screenshot*.png, from sample data
 mise run icons                   # rebuild the icon PNGs (macOS only)
@@ -21,7 +22,7 @@ On the Pi: `journalctl --user-unit glance -f` for the log (`journalctl --user -u
 
 ## Code
 
-- `glance/__main__.py`: the command line (`render`, `serve`, `stops`; `-v` logs every fetch), the request handler and the refresher thread. It fetches nothing itself.
+- `glance/__main__.py`: the command line (`render`, `serve`, `stops`, `setup`; `-v` logs every fetch), the request handler and the refresher thread. It fetches nothing itself.
 - `glance/sources/`: one module per data source, each holding its API client, its cache and its latest good data: `fmi.py` (`Forecasts`, a `Weather` for each place the widgets ask for, and what a forecast is), `hsl.py` (`Transit`, and what a departure is, with the placeholder departures) and `elering.py` (`Electricity`, and what a price is). `Sources` (in `sources/__init__.py`) makes them once per process and is what the commands, the refresher, the request handler and `scene()` are handed. `periodic.py` is what a source refreshed every so many minutes shares (`Weather`, `Electricity`): the interval, keeping the last good answer, retrying sooner after a failure, the disk cache. `glance/upstream.py`: how every source reads an answer; a test fails if a source opens a connection any other way.
 - `glance/schedule.py`: wake times, the moment an image is drawn for, images drawn ahead (`Prerendered`) and shared (`Recent`).
 - `glance/config.py`: `config.toml` and `config.local.toml`, checked at load. It names no source: each source reads and checks its own section (`parse_settings` in its module), held together as `SourceSettings` (`sources/__init__.py`), one field per source as in `Sources`. `glance/checks.py` has the range check both use.
@@ -29,6 +30,7 @@ On the Pi: `journalctl --user-unit glance -f` for the log (`journalctl --user -u
 - `glance/render.py`, `glance/draw.py`, `glance/scene.py`, `glance/i18n.py`: drawing. `draw.py` imports nothing of ours, so widgets can use it without import cycles; it also holds the pen small icons are drawn with (`Pen`). `i18n.py` holds the formats for dates, times, ages, durations and percentages; words belong to whoever shows them, each part keeping its own `WORDS` in English and Finnish (a widget, a source, the status bar).
 - `glance/battery.py`: the battery level.
 - `glance/sun.py`: sunrise, sunset and the day's length, calculated rather than fetched (below, under Data). It imports nothing of ours.
+- `glance/setup.py`: `python -m glance setup`, which `../install.sh` runs on the Pi. It asks which widgets to show (current weather, hours, HSL stops, spot prices, the sun), then only what they need: the Digitransit key (tried at once with a search) and the stops for departures; home for the weather and the sun (an address looked up through Digitransit's geocoding when there is a key, else `lat, lon`). Stops are listed nearest first within 600 m (the routing API's `stopsByRadius`), a station's platforms of one mode merged into one widget, or searched by name; at most three. It writes `config.local.toml` (mode 600, the old one kept as `.bak`) with one screen: the weather, the hours and the sun in a row, the stops side by side below, the spot prices across the bottom, and the example's wake schedule. An existing file is kept unless `--reconfigure`, so the installer's rerun only updates the code. The founder's call (2026-12-11): the questions belong to the widgets chosen.
 - `deploy/`, `tools/` (icons, screenshot), `tests/`.
 
 ## Data
@@ -129,13 +131,13 @@ The README screenshots are drawn from sample data by `tools/make_screenshot.py`,
 
 ## Deploy
 
-`deploy/deploy.sh`, always through `mise run deploy`:
+Two ways in, one way on the Pi. `deploy/deploy.sh` (through `mise run deploy`, which runs the tests first) rsyncs a clone's code, and copies its `config.local.toml` with mode 600, to `~/glance-server.new`; `../install.sh` unpacks the release's `glance-server.tar.gz` there and runs `python -m glance setup` in it. Then `deploy/install-on-pi.sh`:
 
-1. rsyncs the code to `~/glance-server` and copies `config.local.toml` with mode 600;
-2. makes a venv with `--system-site-packages` and compiles the modules (the sandboxed service can't);
-3. draws one image with the new code and config; if that fails, the deploy stops and the old service is left running, but the new code and config are already in place, so the service's next restart loads them (an open fault, in the root file);
-4. installs and restarts the systemd **user** service (no sudo; linger makes it start at boot);
-5. fails if the service isn't up, or has restarted, 12 s later (the code takes ~4 s to load on the Pi). This is what catches a config that draws but can't serve, such as a port below 1024 (`PermissionError` in the log), but only after the restart: the service is then down, restarting every 10 s, until a good deploy (an open fault, in the root file). Its "restarts: 0" can show while the service is failing, between two attempts.
+1. `check`: the one-time setup (`python3-pil`, `python3-venv`, linger) done? `install.sh` runs the missing part with sudo;
+2. `prepare`: takes `config.local.toml` from the running copy if the new one brought none, copies the running copy's venv (making one on a Pi 1 is slow; a half-made one is made again) or makes one with `--system-site-packages`, and compiles the modules (the sandboxed service can't). Always `.venv/bin/python -m pip`: the copied venv's `pip` script names the running copy's venv in its first line;
+3. `activate`: draws one image with the new code and config, beside the running service; if that fails nothing running has changed. Otherwise it stops the service, moves `~/glance-server` to `~/glance-server.prev` (its `cache/` into the new copy), the new copy into its place, installs the unit and starts it (no sudo; linger makes it start at boot). If the service isn't up, or has restarted, 12 s later (the code takes ~4 s to load on the Pi), it puts the previous copy back (the failed one is kept in `~/glance-server.failed`), starts it and fails. That catches a config that draws but can't serve, such as a port below 1024 (`PermissionError` in the log). "restarts: 0" can show while the service is failing, between two attempts.
+
+The service always runs from `~/glance-server`, so the unit's paths and sandbox never change. Moving the folders while the old service still ran would be safe too (its bind mounts follow the folders), but it is stopped first so the cache isn't written during the move.
 
 The unit waits up to 2 minutes for network time (the Pi has no clock of its own), then starts anyway; `TimeoutStartSec=150` keeps systemd's 90 s start limit from ending that wait as a failure. With the network out at boot, the service starts when the wait runs out and serves the cached weather, with no departures until the network is back. Until the first sync the clock starts from the time `systemd-timesyncd` last saved, so it runs behind by at least as long as the Pi was off (from its design; the clock's value before the sync wasn't looked at).
 
@@ -161,6 +163,8 @@ Within the model in the root file. Keep them when changing the code around them.
 ## Not yet tried
 
 Built and tested, but not seen happening on the running system:
+
+- `deploy/install-on-pi.sh` and `python -m glance setup` (GL-11's fix and the installer): run end to end against a stand-in Pi (ssh, systemctl and loginctl faked on Linux: a fresh install, a rerun that updates, a new version that doesn't stay up and is rolled back, `deploy.sh`), not yet on the Pi. The setup's Digitransit calls (address search, `stopsByRadius`) are tested against made-up answers in the API's documented shape; not yet tried live.
 
 - The refusal of a public address. It needs a request from one, and was left untried on purpose: the tests cover it, and trying it means giving the Pi a public address.
 - The battery curve's low end: `full_mv` shifts readings by a constant, which may not hold where the warning appears.

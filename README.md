@@ -75,12 +75,58 @@ flowchart LR
 |---|---|
 | [`glance-server/`](glance-server/) | Python 3.13 + Pillow. Fetches data, renders the screen, serves it over HTTP; deploy scripts for a Raspberry Pi (systemd user service). |
 | [`glance-device/`](glance-device/) | Arduino firmware (PlatformIO) for the reTerminal E1001: Wi-Fi, download, 4-grey drawing, deep sleep, buttons, battery. |
+| [`install.sh`](install.sh) | The installer: the server onto a Pi over ssh, the firmware onto the device over USB. |
 | [`docs/`](docs/) | The screenshots above. |
 
 Both folders use [mise](https://mise.jdx.dev/) for their tools and tasks
 (`mise tasks` lists them).
 
 ## Getting started
+
+### Quick install
+
+You need a Raspberry Pi on your home network with Raspberry Pi OS and ssh on
+(Raspberry Pi Imager's settings can switch it on), a reTerminal E1001 and a
+USB-C data cable. On your own computer (macOS or Linux), run:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hleinone/glance/main/install.sh | sh
+```
+
+It needs only `curl`, `ssh` and `tar`, and installs nothing on your computer.
+It:
+
+1. asks the Pi's ssh address (`pi@raspberrypi.local` unless you renamed it)
+   and copies the server there; the one-time setup on the Pi (two Debian
+   packages, and letting the service start at boot) asks for `sudo` once;
+2. asks which widgets you want, and then only what those need: the
+   [Digitransit key](https://digitransit.fi/en/developers/) and your stops
+   (the nearest are listed) for departures, home for the weather and the
+   sun. That is written to `config.local.toml` on the Pi, which
+   `config.toml` there documents if you want more;
+3. starts the server, and checks it answers: `http://raspberrypi.local:8080/`
+   shows its preview;
+4. asks your 2.4 GHz Wi-Fi and flashes the reTerminal over USB-C with the
+   release's firmware, replacing its stock SenseCraft firmware (Seeed's web
+   flasher can restore that).
+
+Your answers are kept in `~/.config/glance/` (the Wi-Fi password readable
+only by you). Run the same command again to update both to the latest
+release: it asks nothing it already knows. Options go after `sh -s --`:
+`--server-only`, `--device-only`, `--reconfigure` (ask everything again,
+the widgets too), `--version v1.0.0`, `--port /dev/ttyUSB0`.
+
+An update that doesn't start leaves the running version in place: the new
+server is tried before the old one is stopped, and if it doesn't stay up the
+previous one is started again.
+
+On Linux, flashing needs access to serial ports (the `dialout` group: `sudo
+usermod -aG dialout $USER`, then log in again). The Pi's `.local` name has to
+be the Pi's alone (more under Raspberry Pi below).
+
+The rest of this section is the way from a clone of this repository, with
+[mise](https://mise.jdx.dev/): for working on Glance, or setting it up by
+hand.
 
 ### Server
 
@@ -216,7 +262,9 @@ setting up the device.
 ### Device
 
 The firmware replaces the reTerminal's stock SenseCraft firmware (Seeed's web
-flasher can restore it). Copy `glance-device/include/secrets.h.example` to
+flasher can restore it). A build of your own takes the Wi-Fi and the server
+from `include/secrets.h` (the installer's prebuilt firmware reads them from a
+small partition of their own instead). Copy `glance-device/include/secrets.h.example` to
 `glance-device/include/secrets.h` and fill in your 2.4 GHz Wi-Fi and the
 server's address (`http://raspberrypi.local:8080/glance.g2`; its IP address
 only if your router keeps it fixed). `platformio.ini` expects the
@@ -255,7 +303,12 @@ Glance is made for a home network you trust, and should stay there:
   the server's fixed IP address: the `.local` name usually isn't found from
   there.
 - `config.local.toml` and `secrets.h` hold your key and password: they are
-  git-ignored; keep them readable only by you (`chmod 600`).
+  git-ignored; keep them readable only by you (`chmod 600`). The installer
+  writes `config.local.toml` and `~/.config/glance/wifi-password` that way.
+- The installer checks every file it downloads against the release's
+  `SHA256SUMS`, over HTTPS from GitHub. Piping a script into `sh` trusts this
+  repository: read `install.sh` first if you like, or download it and run
+  `sh install.sh`.
 
 ## Development
 
@@ -265,6 +318,11 @@ that part (the project was built with Claude Code). `mise run hooks` in
 `glance-server/` makes every `git push` that changes the server run its tests
 first, and stops the push if one fails (once per clone). `mise run icons` rebuilds the icon PNGs
 from their SVG sources (macOS only); `mise run screenshot` re-renders the screenshots above.
+
+A release is what the installer downloads: pushing a tag (`git tag v1.2.3 &&
+git push origin v1.2.3`) has GitHub Actions run the server's tests, build the
+firmware and publish them (`.github/workflows/release.yml`). Every push and
+pull request builds and tests the same way, without publishing.
 
 ## Licence
 

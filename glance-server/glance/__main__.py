@@ -3,6 +3,7 @@
     python -m glance render [-o glance.png] [--offline] [--lang fi] [--screen NAME]
     python -m glance serve [--port 8080]
     python -m glance stops "Pasila"     # find Digitransit stop ids
+    python -m glance setup [--reconfigure]   # write config.local.toml by asking
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import battery, decks, render, schedule, sun
-from .config import Config, load
+from .config import ROOT, Config, load
 from .sources import Sources, hsl
 
 log = logging.getLogger("glance")
@@ -461,7 +462,16 @@ def main() -> None:
     s.add_argument("--port", type=int, help="override the configured port")
     st = sub.add_parser("stops", help="search HSL stops by name to find their ids")
     st.add_argument("name")
+    su = sub.add_parser("setup", help="write config.local.toml by asking (key, home, stops, language)")
+    su.add_argument("--reconfigure", action="store_true", help="ask again, even if config.local.toml exists")
     args = parser.parse_args()
+
+    if args.command == "setup":
+        # Before loading the config: --reconfigure must work when the old
+        # config.local.toml doesn't.
+        from . import setup
+        setup.main((args.config or ROOT / "config.toml").with_name("config.local.toml"), args.reconfigure)
+        return
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
