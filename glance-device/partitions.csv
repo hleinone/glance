@@ -1,0 +1,13 @@
+# The firmware's flash layout: arduino-esp32's default_8MB.csv with a 4 KB
+# `glance` partition taken from the start of spiffs (unused). It holds the
+# Wi-Fi and server settings install.sh writes (see load_settings() in
+# src/main.cpp); install.sh reads its offset from this file, so every offset
+# is written out. The app partitions are where the default puts them.
+# Name,   Type, SubType,  Offset,   Size,     Flags
+nvs,      data, nvs,      0x9000,   0x5000,
+otadata,  data, ota,      0xe000,   0x2000,
+app0,     app,  ota_0,    0x10000,  0x330000,
+app1,     app,  ota_1,    0x340000, 0x330000,
+glance,   data, 0x40,     0x670000, 0x1000,
+spiffs,   data, spiffs,   0x671000, 0x17F000,
+coredump, data, coredump, 0x7F0000, 0x10000,

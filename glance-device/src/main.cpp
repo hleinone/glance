@@ -17,17 +17,24 @@
 //
 // Flashing works while it sleeps: the USB-serial bridge resets the chip into
 // its bootloader.
+//
+// Wi-Fi and the server's URL come from include/secrets.h when it exists (a
+// build of your own), otherwise from the `glance` settings partition, which
+// install.sh writes beside the prebuilt firmware (see load_settings()).
 
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <driver/rtc_io.h>
+#include <esp_partition.h>
 #include <esp_sleep.h>
 #include <esp_timer.h>
 #include <sys/time.h>
 
 #include "TFT_eSPI.h"
+#if __has_include("secrets.h")
 #include "secrets.h"
+#endif
 
 #ifndef EPAPER_ENABLE
 #error "Seeed_GFX setup not selected: build with -DBOARD_SCREEN_COMBO=520 (see platformio.ini)"
@@ -92,6 +99,8 @@ RTC_DATA_ATTR static uint32_t awake_limit_hits = 0;
 // battery fitted) doesn't count.
 static constexpr int BATTERY_EMPTY_MV = 3300;
 static constexpr int BATTERY_EMPTY_SLEEP_S = 15 * 60;
+// Without Wi-Fi settings (see load_settings) the device can do nothing.
+static constexpr int SETTINGS_MISSING_SLEEP_S = 60 * 60;
 // The longest sleep accepted from the server. Its schedule never asks for
 // more than a day; a larger value (a bug, or something else answering at the
 // server's address over plain HTTP) would leave the screen dead for weeks,
@@ -182,6 +191,82 @@ static void play_press_sound(Button button) {
   LOG.printf("[sound] %s at %lu ms since boot\n", BUTTON_NAME[button], (unsigned long)at);
 }
 
+// --- settings ---------------------------------------------------------------------
+
+// Wi-Fi and the server's URL. A build with include/secrets.h uses its values.
+// The prebuilt firmware (built without one) reads them from the `glance` data
+// partition (partitions.csv), which install.sh writes as text:
+//
+//   glance-settings 1
+//   ssid=<network>
+//   password=<password>
+//   url=http://raspberrypi.local:8080/glance.g2
+//   end
+//
+// ending in a NUL byte (or the erased flash's 0xFF). Read at every wake: 1 KB
+// from flash takes well under a millisecond.
+static constexpr size_t SETTINGS_MAX = 1024;
+static constexpr const char *SETTINGS_MAGIC = "glance-settings 1\n";
+static char settings_buf[SETTINGS_MAX + 1];
+static const char *wifi_ssid = nullptr;
+static const char *wifi_password = nullptr;
+static const char *glance_url = nullptr;
+
+static bool load_settings() {
+#if defined(WIFI_SSID) && defined(WIFI_PASSWORD) && defined(GLANCE_URL)
+  wifi_ssid = WIFI_SSID;
+  wifi_password = WIFI_PASSWORD;
+  glance_url = GLANCE_URL;
+  return true;
+#else
+  const esp_partition_t *part =
+      esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "glance");
+  if (!part) {
+    LOG.println("[settings] no glance partition: flash with install.sh");
+    return false;
+  }
+  const size_t n = min(SETTINGS_MAX, (size_t)part->size);
+  if (esp_partition_read(part, 0, settings_buf, n) != ESP_OK) {
+    LOG.println("[settings] could not read the glance partition");
+    return false;
+  }
+  settings_buf[n] = 0;
+  for (size_t i = 0; i < n; i++)
+    if (settings_buf[i] == 0 || (uint8_t)settings_buf[i] == 0xFF) {
+      settings_buf[i] = 0;
+      break;
+    }
+  if (strncmp(settings_buf, SETTINGS_MAGIC, strlen(SETTINGS_MAGIC)) != 0) {
+    LOG.println("[settings] none written: flash with install.sh");
+    return false;
+  }
+  // Split into lines in place; every line before "end" is key=value.
+  bool ended = false;
+  char *line = settings_buf + strlen(SETTINGS_MAGIC);
+  while (*line && !ended) {
+    char *nl = strchr(line, '\n');
+    if (!nl) break;  // cut short: no "end" line
+    *nl = 0;
+    if (strcmp(line, "end") == 0) {
+      ended = true;
+    } else if (char *eq = strchr(line, '=')) {
+      *eq = 0;
+      const char *value = eq + 1;
+      if (strcmp(line, "ssid") == 0) wifi_ssid = value;
+      else if (strcmp(line, "password") == 0) wifi_password = value;
+      else if (strcmp(line, "url") == 0) glance_url = value;
+    }
+    line = nl + 1;
+  }
+  if (!ended || !wifi_ssid || !*wifi_ssid || !glance_url || strncmp(glance_url, "http://", 7) != 0) {
+    LOG.println("[settings] incomplete: flash again with install.sh");
+    return false;
+  }
+  if (!wifi_password) wifi_password = "";  // an open network
+  return true;
+#endif
+}
+
 // --- network --------------------------------------------------------------------
 
 // The access point found last time, kept across deep sleep: connecting to a
@@ -198,8 +283,8 @@ static void start_wifi() {
   wifi_start = millis();
   WiFi.mode(WIFI_STA);
   WiFi.persistent(false);  // don't write credentials to flash on every wake
-  if (have_ap) WiFi.begin(WIFI_SSID, WIFI_PASSWORD, ap_channel, ap_bssid, true);
-  else WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  if (have_ap) WiFi.begin(wifi_ssid, wifi_password, ap_channel, ap_bssid, true);
+  else WiFi.begin(wifi_ssid, wifi_password);
 }
 
 static bool wait_connected(uint32_t start, uint32_t timeout_ms) {
@@ -221,7 +306,7 @@ static bool connect_wifi() {
     fast = false;
     WiFi.disconnect();
     scan_start = millis();
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    WiFi.begin(wifi_ssid, wifi_password);
   }
   if (!fast) {
     if (!wait_connected(scan_start, WIFI_TIMEOUT_MS)) {
@@ -250,7 +335,7 @@ struct Fetch {
 // it only changes on update().
 static Fetch fetch_and_draw(int battery_mv, Button button) {
   Fetch result;
-  String url = GLANCE_URL;
+  String url = glance_url;
   url += "?battery_mv=" + String(battery_mv);
   if (button != NO_BUTTON) url += String("&button=") + BUTTON_NAME[button];
   HTTPClient http;
@@ -620,6 +705,11 @@ void setup() {
   } else {
     LOG.printf("\n[glance] %s%s%s\n", cause == ESP_SLEEP_WAKEUP_TIMER ? "timer wake" : "power on / reset",
                button != NO_BUTTON ? ", for a press: " : "", button != NO_BUTTON ? BUTTON_NAME[button] : "");
+  }
+  if (!load_settings()) {
+    // Nothing to connect to: no radio, no panel. Look again in an hour (or
+    // at a press), in case the settings are written meanwhile.
+    deep_sleep(SETTINGS_MISSING_SLEEP_S * 1000UL);
   }
   const int battery_mv = read_battery_mv();
   LOG.printf("[battery] %d mV\n", battery_mv);
