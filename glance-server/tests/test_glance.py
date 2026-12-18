@@ -1194,24 +1194,27 @@ class DeckTest(unittest.TestCase):
         self.assertEqual(decks.Deck("d", ("a", "b"), "a").neighbours("a"), ("b",))  # once, not twice
         self.assertEqual(self.NIGHT.neighbours("home"), ())
 
-    def test_selection(self):
-        sel = decks.Selection()
-        self.assertEqual(sel.current(self.DAY), ("trains", 1))  # starts at the deck's start
-        self.assertTrue(sel.step(self.DAY, 1))
-        self.assertEqual(sel.current(self.DAY), ("weather", 2))
-        self.assertTrue(sel.step(self.DAY, 1))
-        self.assertEqual(sel.current(self.DAY), ("home", 0))  # wraps around
-        self.assertTrue(sel.step(self.DAY, -1))
-        self.assertEqual(sel.current(self.DAY), ("weather", 2))  # and back
-        self.assertEqual(sel.current(self.DAY), ("weather", 2))  # stays across wakes
-        # Drawing ahead for a minute in another deck doesn't switch to it.
-        self.assertEqual(sel.peek(self.NIGHT), "home")
-        self.assertEqual(sel.peek(self.DAY), "weather")
-        self.assertEqual(sel.current(self.DAY), ("weather", 2))
-        # A real switch does, and coming back starts the deck over.
-        self.assertFalse(sel.step(self.NIGHT, 1))  # one screen: nothing to change
-        self.assertEqual(sel.current(self.NIGHT), ("home", 0))
-        self.assertEqual(sel.current(self.DAY), ("trains", 1))
+    def test_position(self):
+        day = self.DAY.id
+        self.assertRegex(day, r"^[0-9a-f]{8}$")
+        self.assertEqual(self.DAY.position(None, None), 1)  # the deck's start
+        self.assertEqual(self.DAY.position(day, 2), 2)
+        self.assertEqual(self.DAY.position(day, 0), 0)
+        self.assertEqual(self.DAY.position(day, 3), 1)  # not one of its screens: the start
+        self.assertEqual(self.DAY.position(self.NIGHT.id, 2), 1)  # another deck's: a switch starts over
+        self.assertEqual(self.DAY.position(day, None), 1)
+        # A deck whose screens change is another deck to the device.
+        self.assertNotEqual(decks.Deck("day", ("home", "trains"), "trains").id, day)
+        self.assertEqual(decks.Deck("day", ("home", "trains", "weather"), "home").id, day)  # the start doesn't count
+
+    def test_showing(self):
+        showing = decks.Showing()
+        self.assertEqual(showing.peek(self.DAY), "trains")  # nothing sent yet: the start
+        showing.record(self.DAY, "weather")
+        self.assertEqual(showing.peek(self.DAY), "weather")
+        self.assertTrue(showing.is_showing(self.DAY, "weather"))
+        self.assertFalse(showing.is_showing(self.DAY, "home"))
+        self.assertEqual(showing.peek(self.NIGHT), "home")  # a deck it isn't showing: its start
 
 
 class RenderTest(unittest.TestCase):
@@ -2121,12 +2124,13 @@ class ServerTest(unittest.TestCase):
                 self.assertTrue(1 <= sleep <= 15 * 60 + 27 + 2, sleep)
                 self.assertTrue(r.read().startswith(b"\x89PNG"))
 
-    def get(self, path, client=True):
-        """A request as the device or the preview page sends it (with the client header)."""
+    def get(self, path, client="test"):
+        """A request as the device or the preview page sends it (with the client
+        header, its value `client`), or without the header if `client` is False."""
         import urllib.request
         from glance.__main__ import CLIENT_HEADER
         return urllib.request.urlopen(urllib.request.Request(
-            self.base + path, headers={CLIENT_HEADER: "test"} if client else {}))
+            self.base + path, headers={CLIENT_HEADER: client} if client else {}))
 
     def test_sleep_header_counts_the_drawing_time(self):
         # The device sleeps from when the answer arrives, not from when the request did.
@@ -2155,38 +2159,47 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(self.battery.level(datetime.now(HELSINKI)), 50)
             self.assertIn(mock.call(10, wait_seconds=mock.ANY), refresh.mock_calls)
 
-    def test_buttons_move_through_the_deck(self):
+    def test_device_asks_for_its_screen(self):
         from unittest import mock
         from urllib.request import urlopen
         # config.toml's example: by day the "day" deck, with two screens.
         noon = datetime.now(HELSINKI).replace(hour=12, minute=0, second=30)
         self.enterContext(mock.patch.object(schedule, "plan", return_value=schedule.Plan(noon, 300, 5)))
-        with self.get("/glance.png") as r:
+        with self.get("/glance.png") as r:  # nothing asked: the deck's start
             self.assertEqual(r.headers["X-Glance-Screen"], "day: home (1/2)")
+            self.assertEqual(r.headers["X-Glance-Position"], "0")
             self.assertEqual(r.headers["X-Glance-Deck-Size"], "2")
-        with self.get("/glance.png?button=next") as r:
+            day = r.headers["X-Glance-Deck"]
+        with self.get(f"/glance.png?deck={day}&screen=1") as r:
             self.assertEqual(r.headers["X-Glance-Screen"], "day: departures (2/2)")
-        with self.get("/glance.g2") as r:  # a timed wake keeps the screen
-            self.assertEqual(r.headers["X-Glance-Screen"], "day: departures (2/2)")
-        with urlopen(self.base + "/glance.png?button=next") as r:  # without the client header: ignored
-            self.assertEqual(r.headers["X-Glance-Screen"], "day: departures (2/2)")
-        with self.get("/glance.png?button=next") as r:  # wraps around
+            self.assertEqual((r.headers["X-Glance-Deck"], r.headers["X-Glance-Position"]), (day, "1"))
+        with self.get(f"/glance.png?deck={day}&screen=1") as r:  # asked again (a retry): the same, no step
+            self.assertEqual(r.headers["X-Glance-Position"], "1")
+        with urlopen(self.base + f"/glance.png?deck={day}&screen=1") as r:  # only shows: no header needed
+            self.assertEqual(r.headers["X-Glance-Position"], "1")
+        with self.get(f"/glance.png?deck={day}&screen=7") as r:  # not one of its screens: the start
+            self.assertEqual(r.headers["X-Glance-Position"], "0")
+        with self.get("/glance.png?deck=0badbeef&screen=1") as r:  # another deck (the schedule switched): the start
             self.assertEqual(r.headers["X-Glance-Screen"], "day: home (1/2)")
-        with self.get("/glance.png?button=prev") as r:
-            self.assertEqual(r.headers["X-Glance-Screen"], "day: departures (2/2)")
+        for query in ("deck=DAY&screen=1", f"deck={day}&screen=-1", f"deck={day}&screen=100",
+                      f"deck={day}&screen=x", f"deck={day}&screen=%D9%A1", f"deck={day}&screen=1&screen=0"):
+            with self.subTest(query=query), self.assertRaises(urllib.error.HTTPError) as e:
+                self.get("/glance.png?" + query)
+            self.assertEqual(e.exception.code, 400)
+            self.assertRegex(e.exception.read(), rb"(deck|screen) must be")
 
-    def test_one_screen_deck_answers_no_change(self):
+    def test_refresh_keeps_the_screen(self):
         from unittest import mock
+        from glance.sources.hsl import Transit
         night = datetime.now(HELSINKI).replace(hour=23, minute=30, second=5)
-        fixed = schedule.Plan(night, sleep_seconds=300, interval_minutes=15)
-        with mock.patch.object(schedule, "plan", return_value=fixed):
-            with self.get("/glance.g2?button=next") as r:
-                self.assertEqual(r.status, 204)  # the device keeps its image: no 6 s refresh
-                self.assertEqual(r.read(), b"")
-                self.assertEqual(r.headers["X-Glance-Sleep"], "300")
-                self.assertEqual(r.headers["X-Glance-Deck-Size"], "1")
-            with self.get("/glance.g2?button=refresh") as r:  # the green button still refreshes
+        self.enterContext(mock.patch.object(schedule, "plan", return_value=schedule.Plan(night, 300, 15)))
+        with self.get("/glance.g2") as r:
+            night_deck = r.headers["X-Glance-Deck"]
+            self.assertEqual(r.headers["X-Glance-Deck-Size"], "1")
+        with mock.patch.object(Transit, "refresh") as refresh:
+            with self.get(f"/glance.g2?deck={night_deck}&screen=0&button=refresh") as r:
                 self.assertEqual((r.status, r.headers["X-Glance-Screen"]), (200, "night: home (1/1)"))
+            self.assertIn(mock.call(10, wait_seconds=mock.ANY), refresh.mock_calls)
 
     def test_screen_change_uses_the_screen_drawn_ahead(self):
         from unittest import mock
@@ -2194,10 +2207,15 @@ class ServerTest(unittest.TestCase):
         noon = datetime.now(HELSINKI).replace(hour=12, minute=0, second=40, microsecond=0)
         self.enterContext(mock.patch.object(schedule, "plan", return_value=schedule.Plan(noon, 260, 5)))
         self.prerendered.put(noon.replace(second=0), "departures", {"/glance.png": b"drawn ahead"})
-        with mock.patch.object(render, "render") as draw, mock.patch.object(Transit, "refresh"):
-            with self.get("/glance.png?button=next") as r:  # 40 s into the minute: still that minute's
+        day = decks.Deck("day", ("home", "departures"), "home").id
+        with mock.patch.object(render, "render", wraps=render.render) as draw, mock.patch.object(Transit, "refresh"):
+            self.get(f"/glance.png?deck={day}&screen=0", client="device").read()  # what the device shows
+            draw.reset_mock()
+            with self.get(f"/glance.png?deck={day}&screen=1", client="device") as r:  # a press, 40 s into the minute
                 self.assertEqual(r.read(), b"drawn ahead")
             draw.assert_not_called()
+            with self.get(f"/glance.png?deck={day}&screen=1", client="device") as r:  # the same screen again, late
+                self.assertNotEqual(r.read(), b"drawn ahead")  # a timed wake 40 s late: drawn fresh
 
     def test_dripping_request_is_dropped(self):
         # One byte at a time never trips a per-read timeout; the whole request has a deadline.
