@@ -47,7 +47,7 @@ Running: the server on the Pi as of 5a0543e (night icons in the weather widgets,
 
 Open:
 
-1. Battery: GL-3 was M1's last planned flash, so a full discharge can now be logged in `cache/battery.csv` on the Pi (flashing over USB charges the cell). Once it is, fit the percentage curve from it, or at least check the low end, where the warning appears.
+1. Battery: a full discharge was logged in `cache/battery.csv` on the Pi, about a month on one charge (with a partial one halfway), and the percentage curve fitted from it (2026-12-18). Deploy it; a cleaner run from full to empty would check it.
 2. A failed deploy can leave the service down until a good one (GL-11). One refused by its check has already put the new code and config on the Pi, so the service's next restart loads them; one whose service doesn't stay up has already restarted it with them. Both seen on the Pi.
 3. The wait for network time leaves its `sleep` behind when it runs out, and systemd logs "Found left-over process" as the service starts. Harmless (GL-12).
 4. A weather cache whose `fetched_at` has no time zone stops weather fetches until the file is deleted: each refresh fails comparing it with the clock, outside the part that catches fetch failures (GL-14). Only a damaged or hand-edited file has one; the source always writes the time zone.

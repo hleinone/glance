@@ -8,8 +8,8 @@ Calibration: a full battery reads below the curve's 4.20 V on a real device
 divider reads a few tens of mV low), so `full_mv` (config [battery]) is what
 this device reads when full; readings are shifted by the difference.
 
-Every report is appended to a CSV log (time, mV) to learn the real discharge
-curve and battery life; the last line also restores the level after a restart.
+Every report is appended to a CSV log (time, mV), from which the curve below
+was fitted; the last line also restores the level after a restart.
 """
 
 from __future__ import annotations
@@ -21,13 +21,18 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-# Typical single-cell LiPo discharge curve under light load: (mV, %).
-# Rough by nature: the voltage sags while Wi-Fi is on and recovers after.
+# Measured on the reTerminal E1001 (2026-12-18), from cache/battery.csv over a
+# full discharge: the percentage is the share of its wakes still to come when
+# the reading (a running median of 61) first fell to that voltage. A wake cost
+# about the same on busy and quiet days, so wakes stand in for charge. Its
+# readings were shifted by 70 mV so that full is this curve's 4200. The low end
+# holds more than a generic LiPo curve's: 15 % is left at 3575 on this curve,
+# and 0 is where the device stopped waking.
 _CURVE = [
-    (4200, 100), (4150, 95), (4110, 90), (4080, 85), (4020, 80), (3980, 75),
-    (3950, 70), (3910, 65), (3870, 60), (3850, 55), (3840, 50), (3820, 45),
-    (3800, 40), (3790, 35), (3770, 30), (3750, 25), (3730, 20), (3710, 15),
-    (3690, 10), (3610, 5), (3270, 0),
+    (4200, 100), (4130, 95), (4085, 90), (4060, 85), (4025, 80), (3970, 75),
+    (3960, 70), (3940, 65), (3925, 60), (3890, 55), (3840, 50), (3775, 45),
+    (3725, 40), (3695, 35), (3665, 30), (3640, 25), (3610, 20), (3575, 15),
+    (3515, 10), (3460, 5), (3370, 0),
 ]
 
 LOW_PERCENT = 15  # at or below: warning badge in the status bar

@@ -1594,9 +1594,17 @@ class BatteryTest(unittest.TestCase):
         self.assertEqual(battery.percent(4250), 100)
         self.assertEqual(battery.percent(4200), 100)
         self.assertEqual(battery.percent(3840), 50)
-        self.assertEqual(battery.percent(3845), 52)  # interpolated
-        self.assertEqual(battery.percent(3270), 0)
+        self.assertEqual(battery.percent(3850), 51)  # interpolated
+        self.assertEqual(battery.percent(3370), 0)
         self.assertEqual(battery.percent(3000), 0)
+
+    def test_measured_low_end(self):
+        # The measured discharge: about a tenth of the charge was still left
+        # at 3500 on the curve, where the generic LiPo curve it replaced
+        # showed 3 %.
+        self.assertEqual(battery.percent(3500), 9)
+        self.assertEqual(battery.percent(3575), battery.LOW_PERCENT)
+        self.assertEqual(battery.percent(3400), 2)
 
     def test_reports(self):
         now = datetime(2026, 11, 10, 8, 0, tzinfo=HELSINKI)
@@ -1611,7 +1619,7 @@ class BatteryTest(unittest.TestCase):
 
     def test_calibration(self):
         # A device that reads 4.14 V when full: shift readings so that is 100 %.
-        self.assertEqual(battery.percent(4140), 94)
+        self.assertEqual(battery.percent(4140), 96)
         self.assertEqual(battery.percent(4140, full_mv=4140), 100)
         self.assertEqual(battery.percent(3780, full_mv=4140), 50)  # = 3840 on the curve
         b = battery.Battery(full_mv=4140)

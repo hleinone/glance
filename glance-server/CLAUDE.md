@@ -58,7 +58,7 @@ FMI and Digitransit were verified against the live APIs, and `tests/data/` has a
 
 **Reading an answer** (`upstream.py`): with a deadline for reading the whole answer, headers included (Digitransit and Elering 10 s, FMI 20 s; urllib's own timeout only limits each read, so every read from the connection waits at most what is left of the deadline; connecting, with its TLS handshake, gets what is left once per address tried, and the name lookup is not limited), in pieces up to a 2 MB limit, and with redirects refused (urllib would send the key on to the redirect's target).
 
-**Battery** (`battery.py`): the device sends its voltage; a LiPo curve turns it into a percentage, drawn with an icon in the status bar, with a "Charge battery" badge at 15 % or less. A report is ignored if implausible or over 2 hours old. `[battery] full_mv` is what this device reads when full (a real one reads below the curve's 4.20 V); readings are shifted by the difference. Every report is appended to `cache/battery.csv` (about 600 lines, 18 KB a day), and its last line restores the level after a restart.
+**Battery** (`battery.py`): the device sends its voltage; a curve turns it into a percentage, drawn with an icon in the status bar, with a "Charge battery" badge at 15 % or less. A report is ignored if implausible or over 2 hours old. `[battery] full_mv` is what this device reads when full (a real one reads below the curve's 4.20 V); readings are shifted by the difference. The curve was measured on the reTerminal over a full discharge (2026-12-18, from `cache/battery.csv`; how, in `battery.py`), replacing a generic LiPo curve that showed 3 % with a tenth of the charge left. It holds for another cell only as far as one cell's discharge is like another's. Every report is appended to `cache/battery.csv` (about 600 lines, 18 KB a day), and its last line restores the level after a restart.
 
 ## When things go wrong
 
@@ -163,7 +163,7 @@ Within the model in the root file. Keep them when changing the code around them.
 Built and tested, but not seen happening on the running system:
 
 - The refusal of a public address. It needs a request from one, and was left untried on purpose: the tests cover it, and trying it means giving the Pi a public address.
-- The battery curve's low end: `full_mv` shifts readings by a constant, which may not hold where the warning appears.
+- The measured battery curve (2026-12-18): fitted from the log of a full discharge, not yet deployed, so not yet seen in the status bar.
 - Running since 2026-11-16 but not seen happening yet: a renumbered stop keeping its old id until the new one is found, and a widget that can't be drawn left empty (each logs a warning or an error when it happens); the parsers leaving out values they can't draw, and a departures fetch still running after a request stopped waiting for it (neither logs anything).
 - The deploy's one-time setup check and its linger warning: trying them means undoing the Pi's setup.
 - The sunrise and sunset widget, running on the Pi since 2026-11-19, with the device's next request answered. Not looked at yet on the panel: whether the light grey line drawings of a passed time read well.

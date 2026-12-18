@@ -56,8 +56,8 @@ stale_after_minutes = 5
 wake_offset_seconds = 2
 
 [battery]
-# What the device reads (mV) for a full battery. The percentage uses a generic
-# LiPo curve that is full at 4200; a real device reads less when full (the
+# What the device reads (mV) for a full battery. The percentage uses a curve
+# measured on a reTerminal, full at 4200; a real device reads less when full (the
 # cell settles after charging, and its ADC reads a little low), so set this to
 # what yours shows when fully charged (see cache/battery.csv on the server).
 full_mv = 4200
