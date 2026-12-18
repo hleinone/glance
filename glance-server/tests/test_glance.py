@@ -1465,6 +1465,9 @@ class ScheduleTest(unittest.TestCase):
             cfg = config.load(path)
             self.assertEqual(cfg.wake_schedule.rules[0].days, frozenset({0}))  # one day, without a list
             self.assertEqual([str(n) for n in cfg.allowed_networks], ["100.64.0.0/10"])
+            self.assertIsNone(cfg.battery_full_mv)  # not set: learned from the device
+            path.write_text(f"{MINIMAL}[battery]\nfull_mv = 4100\n")
+            self.assertEqual(config.load(path).battery_full_mv, 4100)
 
     def test_config(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1593,10 +1596,18 @@ class BatteryTest(unittest.TestCase):
     def test_percent(self):
         self.assertEqual(battery.percent(4250), 100)
         self.assertEqual(battery.percent(4200), 100)
-        self.assertEqual(battery.percent(3840), 50)
-        self.assertEqual(battery.percent(3845), 52)  # interpolated
-        self.assertEqual(battery.percent(3270), 0)
+        self.assertEqual(battery.percent(3850), 50)
+        self.assertEqual(battery.percent(3860), 51)  # interpolated
+        self.assertEqual(battery.percent(3380), 0)
         self.assertEqual(battery.percent(3000), 0)
+
+    def test_measured_low_end(self):
+        # The measured discharge: about a tenth of the charge was still left
+        # at 3510 on the curve, where the generic LiPo curve it replaced
+        # showed 4 %.
+        self.assertEqual(battery.percent(3510), 9)
+        self.assertEqual(battery.percent(3585), battery.LOW_PERCENT)
+        self.assertEqual(battery.percent(3410), 2)
 
     def test_reports(self):
         now = datetime(2026, 11, 10, 8, 0, tzinfo=HELSINKI)
@@ -1605,19 +1616,87 @@ class BatteryTest(unittest.TestCase):
         for bad in (None, "", "abc", "12", "9999"):
             b.report(bad, now)
         self.assertIsNone(b.level(now))
-        b.report("3840", now)
+        b.report("3770", now)  # = 3850 on the curve, for the baseline device
         self.assertEqual(b.level(now + timedelta(minutes=30)), 50)
         self.assertIsNone(b.level(now + timedelta(hours=3)))  # too old to show
 
     def test_calibration(self):
         # A device that reads 4.14 V when full: shift readings so that is 100 %.
-        self.assertEqual(battery.percent(4140), 94)
+        self.assertEqual(battery.percent(4140), 95)
         self.assertEqual(battery.percent(4140, full_mv=4140), 100)
-        self.assertEqual(battery.percent(3780, full_mv=4140), 50)  # = 3840 on the curve
+        self.assertEqual(battery.percent(3790, full_mv=4140), 50)  # = 3850 on the curve
         b = battery.Battery(full_mv=4140)
         now = datetime(2026, 11, 10, 8, 0, tzinfo=HELSINKI)
         b.report("4140", now)
         self.assertEqual(b.level(now), 100)
+
+    @staticmethod
+    def charge(start, before, peak, settled, minutes=5):
+        """(time, mV) readings around a charge: discharging at `before`, on
+        USB at `peak`, then taken off and settling at `settled` for 4 hours."""
+        mvs = [before] * 6 + [peak] * 3 + [settled + 10] + [settled] * 48
+        return [(start + timedelta(minutes=minutes * i), mv) for i, mv in enumerate(mvs)]
+
+    def test_learns_full_from_a_charge(self):
+        now = datetime(2026, 11, 10, 8, 0, tzinfo=HELSINKI)
+        learner = battery.FullLearner()
+        changed = [learner.feed(at, mv) for at, mv in self.charge(now, 3800, 4166, 4090)]
+        self.assertEqual(learner.full_mv, 4090)
+        self.assertEqual(changed.count(True), 1)
+        # A partial charge settles lower: ignored.
+        for at, mv in self.charge(now + timedelta(days=1), 3700, 3950, 3900):
+            learner.feed(at, mv)
+        self.assertEqual(learner.full_mv, 4090)
+        # A later full charge a little lower still counts.
+        for at, mv in self.charge(now + timedelta(days=2), 3700, 4160, 4070):
+            learner.feed(at, mv)
+        self.assertEqual(learner.full_mv, 4070)
+
+    def test_ignores_what_is_no_charge(self):
+        now = datetime(2026, 11, 10, 8, 0, tzinfo=HELSINKI)
+        learner = battery.FullLearner()
+        # Still on USB when the readings stop: no settled reading.
+        for i in range(60):
+            learner.feed(now + timedelta(minutes=5 * i), 3800 if i < 5 else 4166)
+        # Far from any reTerminal's full reading (or false reports).
+        for at, mv in self.charge(now + timedelta(days=1), 4000, 4600, 4500):
+            learner.feed(at, mv)
+        # Too few readings once settled.
+        for at, mv in self.charge(now + timedelta(days=2), 3800, 4166, 4090, minutes=40):
+            learner.feed(at, mv)
+        self.assertIsNone(learner.full_mv)
+
+    def test_learned_full_is_kept_and_used(self):
+        now = datetime(2026, 11, 10, 8, 0, tzinfo=HELSINKI)
+        with tempfile.TemporaryDirectory() as d:
+            log_path = Path(d) / "battery.csv"
+            b = battery.Battery(log_path=log_path)
+            self.assertEqual(b.full_mv, battery.BASELINE_FULL_MV)
+            for at, mv in self.charge(now, 3800, 4166, 4090):
+                b.report(str(mv), at)
+            self.assertEqual(b.full_mv, 4090)
+            self.assertEqual((Path(d) / "battery-full.txt").read_text(), "4090\n")
+            b.report("4090", now + timedelta(days=1))
+            self.assertEqual(b.level(now + timedelta(days=1)), 100)
+            # A restart reads it back; the config's value wins over it.
+            self.assertEqual(battery.Battery(log_path=log_path).full_mv, 4090)
+            self.assertEqual(battery.Battery(4150, log_path=log_path).full_mv, 4150)
+            # A damaged saved value: learned again from the log.
+            (Path(d) / "battery-full.txt").write_text("lots\n")
+            self.assertEqual(battery.Battery(log_path=log_path).full_mv, 4090)
+            self.assertEqual((Path(d) / "battery-full.txt").read_text(), "4090\n")
+
+    def test_learns_from_an_older_log(self):
+        # A server that logged before it learned reads the log once at start.
+        # A damaged line or one without a time zone is passed over.
+        now = datetime(2026, 11, 10, 8, 0, tzinfo=HELSINKI)
+        with tempfile.TemporaryDirectory() as d:
+            log_path = Path(d) / "battery.csv"
+            lines = [f"{at.isoformat(timespec='seconds')},{mv}" for at, mv in self.charge(now, 3800, 4166, 4100)]
+            lines[3:3] = ["2026-11-10T08:16:00,3800", "garbage", "2026-11-10T08:17:00,"]
+            log_path.write_text("time,mv\n" + "\n".join(lines) + "\n")
+            self.assertEqual(battery.Battery(log_path=log_path).full_mv, 4100)
+            self.assertEqual((Path(d) / "battery-full.txt").read_text(), "4100\n")
 
     def test_log_and_restore(self):
         now = datetime(2026, 11, 10, 8, 0, tzinfo=HELSINKI)
@@ -1631,7 +1710,7 @@ class BatteryTest(unittest.TestCase):
                 "time,mv", "2026-11-10T08:00:00+02:00,4100", "2026-11-10T08:01:00+02:00,4090"])
             # A restarted server picks up the last reading.
             restarted = battery.Battery(log_path=path)
-            self.assertEqual(restarted.level(now + timedelta(minutes=2)), battery.percent(4090))
+            self.assertEqual(restarted.level(now + timedelta(minutes=2)), battery.percent(4090, battery.BASELINE_FULL_MV))
             path.write_text("time,mv\n")  # only a header: nothing to restore
             self.assertIsNone(battery.Battery(log_path=path).level(now))
 
@@ -2031,7 +2110,7 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(r.headers["Content-Type"], "application/octet-stream")
             self.assertTrue(r.headers["X-Glance-Sleep"])
             self.assertEqual(len(r.read()), 96000)
-        self.get("/glance.g2?battery_mv=3840").read()
+        self.get("/glance.g2?battery_mv=3770").read()  # 50 % for the baseline device
         self.assertEqual(self.battery.level(datetime.now(HELSINKI)), 50)
         for path in ("/glance.png", "/glance.png?refresh=1&battery_mv=bogus"):
             with self.get(path) as r:
@@ -2072,7 +2151,7 @@ class ServerTest(unittest.TestCase):
             self.get("/glance.png?refresh=1&battery_mv=2600", client=False).read()
             self.assertIsNone(self.battery.level(datetime.now(HELSINKI)))
             self.assertNotIn(mock.call(10, wait_seconds=mock.ANY), refresh.mock_calls)  # not treated as a button press
-            self.get("/glance.png?refresh=1&battery_mv=3840").read()
+            self.get("/glance.png?refresh=1&battery_mv=3770").read()
             self.assertEqual(self.battery.level(datetime.now(HELSINKI)), 50)
             self.assertIn(mock.call(10, wait_seconds=mock.ANY), refresh.mock_calls)
 

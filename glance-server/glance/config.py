@@ -43,7 +43,7 @@ class Config:
     allowed_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
     wake_schedule: WakeSchedule = WakeSchedule()
     wake_offset_seconds: float = 2
-    battery_full_mv: int = 4200  # what this device reads for a full battery
+    battery_full_mv: int | None = None  # what this device reads when full; None: learn it
 
     def wanted(self, kind: type[T]) -> dict[str, T]:
         """What the widgets on any screen ask a source for, of this kind (the
@@ -134,7 +134,8 @@ def load(path: Path | None = None, local_overrides: bool = True) -> Config:
         allowed_networks=networks,
         wake_offset_seconds=within(device.get("wake_offset_seconds", 2), 0, 59, "wake_offset_seconds", float),
         # Within what the device can report (battery.PLAUSIBLE_MV), and a LiPo can be full at.
-        battery_full_mv=within(raw.get("battery", {}).get("full_mv", 4200), 3500, 5000, "[battery] full_mv"),
+        battery_full_mv=(None if (full_mv := raw.get("battery", {}).get("full_mv")) is None
+                         else within(full_mv, 3500, 5000, "[battery] full_mv")),
     )
 
 
