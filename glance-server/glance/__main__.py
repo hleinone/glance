@@ -123,13 +123,20 @@ PREVIEW_HTML = """<!doctype html>
 · <a href="/glance.png" style="color:#ccc">glance.png</a></p></div>
 <script>
   let timer;
+  // Like the device, the page keeps track of its screen: the deck and
+  // position of the last answer, moved by the buttons.
+  let deck = '', position = 0, size = 1;
   // press: '' (a timed wake), 'prev', 'next' or 'refresh', like the device's buttons.
   async function load(press) {
     clearTimeout(timer);
+    let want = position;
+    if (press === 'prev' || press === 'next') want = (position + (press === 'next' ? 1 : size - 1)) % size;
+    const q = new URLSearchParams();
+    if (deck) { q.set('deck', deck); q.set('screen', want); }
+    if (press === 'refresh') q.set('button', 'refresh');
     let r;
     try {
-      r = await fetch('/glance.png' + (press ? '?button=' + press : ''),
-                      { cache: 'no-store', headers: { 'X-Glance-Client': 'preview' } });
+      r = await fetch('/glance.png?' + q, { cache: 'no-store', headers: { 'X-Glance-Client': 'preview' } });
       if (!r.ok) throw new Error(r.status);
     } catch (e) {  // server down or restarting: try again, as the device does
       document.getElementById('s').textContent = 'server not answering, retrying in 30 s';
@@ -138,17 +145,15 @@ PREVIEW_HTML = """<!doctype html>
     }
     const sleep = parseInt(r.headers.get('X-Glance-Sleep') || '60', 10);
     const at = new Date(Date.now() + sleep * 1000).toLocaleTimeString();
-    let note = '';
-    if (r.status === 204) {  // nothing to change: the device keeps its image
-      note = ' (only one screen in this deck: nothing to change)';
-    } else {
-      const img = document.getElementById('g');
-      const old = img.src;
-      img.src = URL.createObjectURL(await r.blob());
-      if (old) URL.revokeObjectURL(old);
-      document.getElementById('screen').textContent = r.headers.get('X-Glance-Screen') || '';
-    }
-    document.getElementById('s').textContent = `next wake in ${sleep} s (${at})${note}`;
+    deck = r.headers.get('X-Glance-Deck') || '';
+    position = parseInt(r.headers.get('X-Glance-Position') || '0', 10);
+    size = parseInt(r.headers.get('X-Glance-Deck-Size') || '1', 10);
+    const img = document.getElementById('g');
+    const old = img.src;
+    img.src = URL.createObjectURL(await r.blob());
+    if (old) URL.revokeObjectURL(old);
+    document.getElementById('screen').textContent = r.headers.get('X-Glance-Screen') || '';
+    document.getElementById('s').textContent = `next wake in ${sleep} s (${at})`;
     timer = setTimeout(() => load(''), sleep * 1000);
   }
   for (const [id, press] of [['prev', 'prev'], ['next', 'next'], ['b', 'refresh']])
@@ -252,17 +257,32 @@ class _RequestDeadline(io.RawIOBase):
         return self._sock.recv_into(buffer)
 
 
+_DECK_ID = re.compile(r"[0-9a-f]{8}")
+
+
+def parse_screen_query(query: dict[str, list[str]]) -> tuple[str | None, int | None] | str:
+    """(deck id, screen position) a request asks for, either None if absent;
+    or what is wrong with them."""
+    deck_ids, screens = query.get("deck"), query.get("screen")
+    if deck_ids is not None and (len(deck_ids) != 1 or not _DECK_ID.fullmatch(deck_ids[0])):
+        return "deck must be the 8 hex digits of an earlier answer's X-Glance-Deck"
+    if screens is not None and (len(screens) != 1 or not screens[0].isascii() or not screens[0].isdigit()
+                                or len(screens[0]) > 2):
+        return "screen must be a whole number from 0 to 99"
+    return (deck_ids[0] if deck_ids else None, int(screens[0]) if screens else None)
+
+
 def log_safe(text: str) -> str:
     return _UNSAFE_IN_LOG.sub(lambda m: "\\\\" if m[0] == "\\" else f"\\x{ord(m[0]):02x}", text)
 
 
 def make_handler(
     cfg: Config, sources: Sources, prerendered: schedule.Prerendered | None = None,
-    device_battery: battery.Battery | None = None, selection: decks.Selection | None = None,
+    device_battery: battery.Battery | None = None, showing: decks.Showing | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     prerendered = prerendered or schedule.Prerendered()
     device_battery = device_battery or battery.Battery()
-    selection = selection or decks.Selection()
+    showing = showing or decks.Showing()
     recent = schedule.Recent()
     transit = sources.transit
 
@@ -305,11 +325,14 @@ def make_handler(
                 # to it: for that the browser first asks the server's
                 # permission (a CORS preflight), which this server never gives.
                 trusted = self.headers.get(CLIENT_HEADER) is not None
-                # A button: "prev" / "next" move through the deck's screens,
-                # "refresh" (or refresh=1, as older firmware sends) refetches.
+                # The green button: fresh data (refresh=1 as older firmware sends).
                 button = (query.get("button") or [None])[0] if trusted else None
                 refresh = trusted and (query.get("refresh") == ["1"] or button == "refresh")
-                step = {"prev": -1, "next": 1}.get(button)
+                # The screen asked for: the device keeps track of it (decks.py).
+                wanted = parse_screen_query(query)
+                if isinstance(wanted, str):
+                    self._send(400, "text/plain", wanted.encode() + b"\n")
+                    return
                 if trusted:
                     # The device reports its battery with every request.
                     device_battery.report((query.get("battery_mv") or [None])[0], datetime.now(cfg.tz))
@@ -322,17 +345,15 @@ def make_handler(
                 plan = schedule.plan(datetime.now(cfg.tz), cfg.wake_schedule, cfg.wake_offset_seconds)
                 planned_at = time.monotonic()
                 deck = cfg.deck_at(plan.display_time)
-                # How many screens the deck has: the device skips a white
-                # button press altogether on a deck of one.
-                deck_size = {"X-Glance-Deck-Size": str(len(deck.screens))}
-                if step and not selection.step(deck, step):
-                    # One screen in this deck: nothing to change. The device
-                    # keeps its image and goes back to sleep (no 6 s refresh).
-                    sleep = max(1, round(plan.sleep_seconds - (time.monotonic() - planned_at)))
-                    self._send(204, "text/plain", b"", {"X-Glance-Sleep": str(sleep), **deck_size})
-                    return
-                screen, position = selection.current(deck)
-                if step:  # the screen drawn ahead for a press, if it's still that minute
+                position = deck.position(*wanted)
+                screen = deck.screens[position]
+                device = self.headers.get(CLIENT_HEADER) == "device"
+                # Another screen than the device was sent last: a press. The
+                # one drawn ahead serves it anywhere in its minute.
+                changed = device and not showing.is_showing(deck, screen)
+                if device:
+                    showing.record(deck, screen)
+                if changed and not refresh:
                     body = prerendered.get(plan.display_time, screen, url.path, max_late=timedelta(minutes=1),
                                            data=transit.fetched_at)
                 elif not refresh:
@@ -359,7 +380,11 @@ def make_handler(
                     "X-Glance-Sleep": str(sleep),
                     # For the preview page (and logs): which screen this is.
                     "X-Glance-Screen": f"{deck.name}: {screen} ({position + 1}/{len(deck.screens)})",
-                    **deck_size,
+                    # What the device asks for next time, a press moving the
+                    # position (wrapping around at the deck's size).
+                    "X-Glance-Deck": deck.id,
+                    "X-Glance-Position": str(position),
+                    "X-Glance-Deck-Size": str(len(deck.screens)),
                 })
             elif url.path == "/":
                 self._send(200, "text/html; charset=utf-8", PREVIEW_HTML.encode())
@@ -391,7 +416,7 @@ def cmd_serve(cfg: Config, args: argparse.Namespace) -> None:
     transit = sources.transit
     prerendered = schedule.Prerendered()
     device_battery = battery.Battery(cfg.battery_full_mv, cfg.cache_dir / "battery.csv")
-    selection = decks.Selection()
+    showing = decks.Showing()
     stop = threading.Event()
 
     def refresher() -> None:
@@ -419,13 +444,13 @@ def cmd_serve(cfg: Config, args: argparse.Namespace) -> None:
                 transit.refresh(transit.settings.min_refresh_seconds, wait_seconds=POLL_WAIT)
                 started = time.monotonic()
                 interval = cfg.wake_schedule.interval_at(minute)
-                # The screen that minute will show: the selected one, or the
+                # The screen that minute will show: the one the device was sent last, or the
                 # start of another deck if the schedule switches at that minute.
                 # Then its neighbours, for a button press that changes screens.
                 deck = cfg.deck_at(minute)
-                showing = selection.peek(deck)
+                showing_screen = showing.peek(deck)
                 sc = scene(cfg, sources, minute, device_battery, interval)
-                for screen in (showing, *deck.neighbours(showing)):
+                for screen in (showing_screen, *deck.neighbours(showing_screen)):
                     img = render.render(cfg, sc, screen, deck, forgiving=True)
                     prerendered.put(minute, screen, {path: encode(img) for path, (encode, _) in render.FORMATS.items()},
                                     data=sc.departures_fetched_at)
@@ -435,7 +460,7 @@ def cmd_serve(cfg: Config, args: argparse.Namespace) -> None:
             log.debug("pre-rendered %s in %.1f s", minute.strftime("%H:%M"), time.monotonic() - started)
 
     threading.Thread(target=refresher, daemon=True).start()
-    Handler = make_handler(cfg, sources, prerendered, device_battery, selection)
+    Handler = make_handler(cfg, sources, prerendered, device_battery, showing)
 
     server = ThreadingHTTPServer((cfg.host, cfg.port), Handler)
     log.info("serving on http://%s:%d/ (image at /glance.png, /glance.g2)", cfg.host, cfg.port)

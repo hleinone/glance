@@ -64,8 +64,9 @@ flowchart LR
   Images are drawn in advance so the device's radio is on for as short a time
   as possible.
 - **Screens and buttons:** several screens, in decks picked by time of day;
-  the two white buttons step through the deck, the green one updates the
-  screen with freshly fetched departures.
+  the two white buttons step through the deck (quick presses add up, so two
+  go two screens on in one update), the green one updates the screen with
+  freshly fetched departures.
 - **Robust:** stale data is flagged in the status bar; if the server can't be
   reached, the device retries less and less often and marks the screen offline.
 

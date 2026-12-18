@@ -2,9 +2,12 @@
 // image the server renders, draw it in the panel's 4 greys, then deep-sleep
 // for as long as the server says (X-Glance-Sleep). Each wake starts from
 // setup(). A press on any of the three buttons wakes it early: the two white
-// ones on the left step through the server's deck of screens (?button=prev,
-// ?button=next), the green one on the right asks for fresh data
-// (?button=refresh). The battery voltage goes along with every request
+// ones on the left step through the server's deck of screens, the green one on
+// the right asks for fresh data (?button=refresh). The device keeps track of
+// the screen it shows, as the server's last image named it, and asks for it
+// (?deck=&screen=) at every wake, or for the one a press leads to: presses
+// made while it is already updating add up, so two quick presses go two
+// screens on in one update. The battery voltage goes along with every request
 // (?battery_mv=), and the server draws the level. A press is answered at once
 // with a sound from the buzzer, since the new image takes 8 s or more to
 // appear.
@@ -29,6 +32,8 @@
 #include <esp_partition.h>
 #include <esp_sleep.h>
 #include <esp_timer.h>
+#include <soc/gpio_reg.h>
+#include <soc/soc.h>
 #include <sys/time.h>
 
 #include "TFT_eSPI.h"
@@ -59,7 +64,7 @@ static constexpr uint32_t HTTP_TIMEOUT_MS = 10000;
 static constexpr gpio_num_t BUTTONS[] = {GPIO_NUM_3, GPIO_NUM_4, GPIO_NUM_5};
 enum Button : uint8_t { NO_BUTTON, REFRESH, NEXT, PREV };
 static constexpr Button BUTTON_ACTION[] = {REFRESH, NEXT, PREV};  // by BUTTONS index
-static const char *const BUTTON_NAME[] = {"none", "refresh", "next", "prev"};  // as the server's ?button=
+static const char *const BUTTON_NAME[] = {"none", "refresh", "next", "prev"};  // for the log
 // Battery: GPIO21 switches on the voltage divider read on GPIO1 (half the
 // battery voltage).
 static constexpr int PIN_BATTERY_ADC = 1;
@@ -71,6 +76,9 @@ static constexpr int PIN_BATTERY_EN = 21;
 static constexpr gpio_num_t PIN_BUZZER = GPIO_NUM_45;
 
 static constexpr int DEFAULT_SLEEP_S = 60;  // if the server doesn't say
+// Presses during the download ask again for the screen they lead to, at most
+// this many times in one update (each ~0.2 s over the Wi-Fi already up).
+static constexpr int MAX_FETCHES_AGAIN = 2;
 // The shortest sleeps the server may ask for repeatedly. One short sleep is
 // normal (an update just before a wake minute), several in a row are not: a
 // server fault that kept answering "1 s" would have the panel refreshing all
@@ -114,10 +122,26 @@ RTC_DATA_ATTR static uint32_t failures = 0;  // consecutive, kept across deep sl
 // From this many failures in a row, mark the screen as offline (once per outage).
 static constexpr uint32_t OFFLINE_MARK_AFTER = 3;
 RTC_DATA_ATTR static bool offline_mark_shown = false;
-// Screens in the server's current deck, from its last answer (0 = not known
-// yet). On a deck of one, a white button has nothing to change, so a press is
-// ignored without waking the radio.
+// The screen showing, as the server's last image named it: its deck
+// (X-Glance-Deck, 8 hex digits; empty until the first image), its position in
+// the deck (X-Glance-Position) and the deck's size (X-Glance-Deck-Size; 0 =
+// not known yet). The device asks for that screen at every wake, or for the
+// one presses lead to; the server answers with the deck's start if the
+// schedule has switched decks since. On a deck of one, a white button has
+// nothing to change, so a press is ignored without waking the radio.
+RTC_DATA_ATTR static char deck_id[9] = "";
+RTC_DATA_ATTR static uint8_t position = 0;
 RTC_DATA_ATTR static uint8_t deck_size = 0;
+// What presses ask for: screens to move (next +1, prev -1, added up; 0 when
+// they cancel out) and fresh data (the green button).
+struct Presses {
+  int16_t steps;
+  bool refresh;
+};
+// Presses made while awake that get an update of their own, or whose update
+// failed: carried over sleep to the next update. Asking for a screen (not for
+// a step) makes a retry safe: it can't step twice.
+RTC_DATA_ATTR static Presses pending = {0, false};
 // When the timer wake planned at the last sleep is due, in rtc_now_ms() terms:
 // a press that is ignored goes back to sleep until then.
 RTC_DATA_ATTR static int64_t wake_due_ms = 0;
@@ -172,6 +196,31 @@ static void buzzer_quiet() {
 static void buzzer_hold_for_sleep() {
   gpio_hold_en(PIN_BUZZER);
   gpio_deep_sleep_hold_en();
+}
+
+static void add_press(Presses &p, Button b) {
+  if (b == REFRESH) p.refresh = true;
+  else if (b == NEXT) p.steps++;
+  else if (b == PREV) p.steps--;
+}
+
+static void add_presses(Presses &p, const Presses &more) {
+  p.steps += more.steps;
+  p.refresh = p.refresh || more.refresh;
+}
+
+// Whether presses have anything to change on a deck of `size` screens: fresh
+// data, or a step that doesn't come back to the same screen (on a deck of
+// one, or of unknown size, none do).
+static bool worth_doing(const Presses &p, uint8_t size = deck_size) {
+  return p.refresh || (size > 1 && p.steps % size != 0);
+}
+
+// The position `steps` screens on from `from`, wrapping around a deck of `size`.
+static uint8_t moved(uint8_t from, int steps, uint8_t size = deck_size) {
+  if (size < 2) return from;
+  const int n = size;
+  return uint8_t(((from + steps) % n + n) % n);
 }
 
 static void play_press_sound(Button button) {
@@ -287,9 +336,12 @@ static void start_wifi() {
   else WiFi.begin(wifi_ssid, wifi_password);
 }
 
+static void sound_new_presses();
+
 static bool wait_connected(uint32_t start, uint32_t timeout_ms) {
   while (WiFi.status() != WL_CONNECTED) {
     if (millis() - start > timeout_ms) return false;
+    sound_new_presses();  // a press while connecting: its sound now, not after the refresh
     delay(20);
   }
   return true;
@@ -324,20 +376,39 @@ static bool connect_wifi() {
 
 struct Fetch {
   bool ok = false;
-  bool answered = false;          // the server got the request (any HTTP status)
-  bool no_change = false;         // 204: nothing to draw (a white button on a deck of one)
   int sleep_s = DEFAULT_SLEEP_S;  // as the server said when it answered
   uint32_t answered_at = 0;       // millis() when the response arrived
+  char deck[9] = "";              // the screen it sent (empty if the server didn't say)
+  uint8_t position = 0;
+  uint8_t deck_size = 0;
 };
 
-// Fetch the image into the frame buffer. On failure the frame buffer may be
-// partly overwritten, but the panel keeps showing the previous image, since
-// it only changes on update().
-static Fetch fetch_and_draw(int battery_mv, Button button) {
+static bool is_number(const String &s) {
+  if (s.length() == 0 || s.length() > 2) return false;
+  for (char c : s)
+    if (c < '0' || c > '9') return false;
+  return true;
+}
+
+static bool is_deck_id(const String &s) {
+  if (s.length() != 8) return false;
+  for (char c : s)
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+  return true;
+}
+
+// Fetch the image of the screen at `screen` of `deck` (empty: the server's
+// choice, the start of its deck) into the
+// frame buffer, with fresh data if `refresh`. On failure the frame buffer may
+// be partly overwritten, but the panel keeps showing the previous image,
+// since it only changes on update().
+static Fetch fetch_and_draw(int battery_mv, const char *deck, uint8_t screen, bool refresh) {
   Fetch result;
   String url = glance_url;
   url += "?battery_mv=" + String(battery_mv);
-  if (button != NO_BUTTON) url += String("&button=") + BUTTON_NAME[button];
+  if (deck[0]) url += String("&deck=") + deck + "&screen=" + String(screen);
+  if (refresh) url += "&button=refresh";
+  if (deck[0]) LOG.printf("[http] asking for screen %u%s\n", screen + 1, refresh ? ", with fresh data" : "");
   HTTPClient http;
   http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
   http.setTimeout(HTTP_TIMEOUT_MS);
@@ -346,14 +417,13 @@ static Fetch fetch_and_draw(int battery_mv, Button button) {
   // with this header: a web page can make a browser at home send a plain GET
   // to the server, but not one with a header of its own.
   http.addHeader("X-Glance-Client", "device");
-  const char *headers[] = {"X-Glance-Sleep", "X-Glance-Deck-Size"};
-  http.collectHeaders(headers, 2);
+  const char *headers[] = {"X-Glance-Sleep", "X-Glance-Deck-Size", "X-Glance-Deck", "X-Glance-Position"};
+  http.collectHeaders(headers, 4);
 
   const uint32_t start = millis();
   const int code = http.GET();
   result.answered_at = millis();
-  result.answered = code > 0;
-  if (code != HTTP_CODE_OK && code != HTTP_CODE_NO_CONTENT) {
+  if (code != HTTP_CODE_OK) {
     LOG.printf("[http] GET failed: %d %s\n", code, http.errorToString(code).c_str());
     http.end();
     return result;
@@ -365,13 +435,18 @@ static Fetch fetch_and_draw(int battery_mv, Button button) {
   } else if (sleep_s > 0) {
     result.sleep_s = sleep_s;
   }
+  // Which screen this is. Anything odd leaves the deck unnamed: the next
+  // request then gets the deck's start, and presses wait for a good answer.
+  const String got_deck = http.header("X-Glance-Deck");
   const int size = http.header("X-Glance-Deck-Size").toInt();
-  if (size > 0) deck_size = min(size, 255);
-  if (code == HTTP_CODE_NO_CONTENT) {
-    LOG.printf("[http] no change (deck of %d), sleep %d s\n", size, result.sleep_s);
-    http.end();
-    result.ok = result.no_change = true;
-    return result;
+  const String pos = http.header("X-Glance-Position");
+  const int p = pos.toInt();
+  if (is_deck_id(got_deck) && size > 0 && size <= 99 && is_number(pos) && p < size) {
+    memcpy(result.deck, got_deck.c_str(), sizeof(result.deck));
+    result.position = p;
+    result.deck_size = size;
+  } else {
+    LOG.printf("[http] no usable screen: deck '%s', position '%s' of %d\n", got_deck.c_str(), pos.c_str(), size);
   }
   if (http.getSize() != (int)G2_BYTES) {
     LOG.printf("[http] unexpected size %d (want %u)\n", http.getSize(), G2_BYTES);
@@ -416,7 +491,8 @@ static Fetch fetch_and_draw(int battery_mv, Button button) {
     return result;
   }
   result.ok = true;
-  LOG.printf("[http] image fetched in %lu ms, sleep %d s\n", millis() - start, result.sleep_s);
+  LOG.printf("[http] image fetched in %lu ms: screen %u of %u, sleep %d s\n", millis() - start,
+             result.position + 1, result.deck_size, result.sleep_s);
   return result;
 }
 
@@ -517,62 +593,98 @@ static void panel_off() {
 // --- buttons while awake -------------------------------------------------------------
 
 // A press while awake (during an update) can't wake us, so catch it with an
-// interrupt and do another update for it right after this one.
+// interrupt. Presses while connecting or downloading join the update under
+// way (they change the screen it asks for); presses during the panel refresh
+// get one more update right after, for all of them together.
 //
-// Only falling edges (press = low) are used, never the pin's current level:
-// during the panel refresh Seeed's driver keeps interrupts blocked for long
-// stretches, so the handler can run after the button is already released.
-// Bounces don't matter (one press or several, the result is one update, for
-// the button pressed last). The button that woke us is ignored for its first
-// second: that's its release bouncing, not a new press.
+// Each press is counted once, on any edge (CHANGE) with the pin's level read
+// in the handler: a low after DEBOUNCE_US without edges is a press; the edges
+// that follow within it are its bounce. The handler may run late: the display
+// driver keeps interrupts blocked for long stretches of the refresh, and the
+// edges in between come as one call. A high with no low seen before it is
+// then a whole press (pressed and released while blocked) and counts; more
+// presses inside one such stretch count as one. The button that woke us is
+// down at boot or already released: either way its release is no new press.
 static constexpr int NUM_BUTTONS = sizeof(BUTTONS) / sizeof(BUTTONS[0]);
-static constexpr uint32_t WAKE_BUTTON_IGNORE_MS = 1000;
-static volatile uint32_t armed_at[NUM_BUTTONS];  // ignore edges before this (ms since boot)
-static volatile bool pressed_awake[NUM_BUTTONS];
-static volatile uint32_t edges[NUM_BUTTONS];     // for the log
-static volatile int last_pressed = -1;           // BUTTONS index of the latest press while awake
-// A press while awake, or one whose update failed: carried over sleep to the next update.
-RTC_DATA_ATTR static Button pending_button = NO_BUTTON;
+static constexpr int64_t DEBOUNCE_US = 50 * 1000;
+// Copies in internal RAM for the handler, which may run while flash is busy
+// (Wi-Fi does that): no flash-resident tables, no digitalRead() or millis().
+static constexpr int8_t step_of(Button b) { return b == NEXT ? 1 : b == PREV ? -1 : 0; }
+static_assert(NUM_BUTTONS == 3, "ISR_PIN and ISR_STEP list three buttons");
+static DRAM_ATTR const uint8_t ISR_PIN[] = {BUTTONS[0], BUTTONS[1], BUTTONS[2]};
+static DRAM_ATTR const int8_t ISR_STEP[] = {step_of(BUTTON_ACTION[0]), step_of(BUTTON_ACTION[1]),
+                                            step_of(BUTTON_ACTION[2])};  // 0: the green one
+static portMUX_TYPE presses_mux = portMUX_INITIALIZER_UNLOCKED;
+// All below under presses_mux.
+static int64_t last_edge_us[NUM_BUTTONS];
+static bool down[NUM_BUTTONS];
+static uint32_t edges[NUM_BUTTONS];         // for the log
+static uint32_t counted[NUM_BUTTONS];       // presses, for the log
+static Presses awake = {0, false};          // presses not yet taken
+static uint32_t heard = 0;                  // presses in all, for their sound
+static int last_heard = -1;                 // BUTTONS index of the latest
+static uint32_t sounded = 0;                // presses whose sound has played (main task only)
 
-// Interrupt context, possibly while flash is busy (Wi-Fi does that): only
-// IRAM-safe calls (no millis(); esp_timer_get_time() is safe).
-static void IRAM_ATTR on_button_press(void *arg) {
+static void IRAM_ATTR on_button_edge(void *arg) {
   const int i = (int)(intptr_t)arg;
-  const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+  const int64_t now = esp_timer_get_time();
+  const bool low = !((REG_READ(GPIO_IN_REG) >> ISR_PIN[i]) & 1);
+  portENTER_CRITICAL_ISR(&presses_mux);
   edges[i] = edges[i] + 1;
-  if ((int32_t)(now - armed_at[i]) >= 0) {
-    pressed_awake[i] = true;
-    last_pressed = i;
+  const bool quiet = now - last_edge_us[i] >= DEBOUNCE_US;
+  last_edge_us[i] = now;
+  if (!down[i] && quiet) {
+    counted[i] = counted[i] + 1;
+    if (ISR_STEP[i]) awake.steps += ISR_STEP[i];
+    else awake.refresh = true;
+    heard = heard + 1;
+    last_heard = i;
   }
+  down[i] = low;
+  portEXIT_CRITICAL_ISR(&presses_mux);
 }
 
 static void watch_buttons() {
   LOG.print("[button] at boot:");
+  const int64_t now = esp_timer_get_time();
   for (int i = 0; i < NUM_BUTTONS; i++) {
-    const bool down = digitalRead(BUTTONS[i]) == LOW;
-    LOG.printf(" GPIO%d=%s", BUTTONS[i], down ? "DOWN" : "up");
-    armed_at[i] = down ? (uint32_t)(esp_timer_get_time() / 1000) + WAKE_BUTTON_IGNORE_MS : 0;
-    pressed_awake[i] = false;
-    edges[i] = 0;
-    last_pressed = -1;
-    attachInterruptArg(BUTTONS[i], on_button_press, (void *)(intptr_t)i, FALLING);
+    const bool is_down = digitalRead(BUTTONS[i]) == LOW;
+    LOG.printf(" GPIO%d=%s", BUTTONS[i], is_down ? "DOWN" : "up");
+    down[i] = is_down;
+    last_edge_us[i] = now;  // a bounce just as we start is no press
+    edges[i] = counted[i] = 0;
+    attachInterruptArg(BUTTONS[i], on_button_edge, (void *)(intptr_t)i, CHANGE);
   }
   LOG.println();
 }
 
-// Whether a white button has anything to do: not on a deck of one screen.
-static bool worth_doing(Button b) {
-  return !((b == PREV || b == NEXT) && deck_size == 1);
+// The presses made while awake since the last call.
+static Presses take_presses() {
+  portENTER_CRITICAL(&presses_mux);
+  const Presses p = awake;
+  awake = {0, false};
+  portEXIT_CRITICAL(&presses_mux);
+  return p;
 }
 
-// The button pressed last while awake (and logs them), or NO_BUTTON.
-static Button pressed_while_awake() {
-  for (int i = 0; i < NUM_BUTTONS; i++) {
-    if (edges[i]) LOG.printf("[button] GPIO%d: %lu edges while awake\n", BUTTONS[i], (unsigned long)edges[i]);
-    if (pressed_awake[i]) LOG.printf("[button] GPIO%d pressed while awake\n", BUTTONS[i]);
-  }
-  const int i = last_pressed;
-  return i >= 0 ? BUTTON_ACTION[i] : NO_BUTTON;
+// The sound for presses heard since the last one played (one sound for
+// several, of the latest press's kind). Silent for a white press on a deck of
+// one, which changes nothing.
+static void sound_new_presses() {
+  portENTER_CRITICAL(&presses_mux);
+  const uint32_t n = heard;
+  const int i = last_heard;
+  portEXIT_CRITICAL(&presses_mux);
+  if (n == sounded || i < 0) return;
+  sounded = n;
+  const Button b = BUTTON_ACTION[i];
+  if (b == REFRESH || deck_size > 1) play_press_sound(b);
+}
+
+static void log_presses() {
+  for (int i = 0; i < NUM_BUTTONS; i++)
+    if (edges[i]) LOG.printf("[button] GPIO%d: %lu edges, %lu presses while awake\n", BUTTONS[i],
+                             (unsigned long)edges[i], (unsigned long)counted[i]);
 }
 
 // Wake from deep sleep on any button (pressed = low). The RTC domain stays
@@ -628,21 +740,23 @@ static void start_awake_limit() {
 
 static void deep_sleep(uint32_t ms) {
   awake_limit_hits = 0;  // got here by itself: nothing hung
-  const Button pressed = pressed_while_awake();
-  if (pressed != NO_BUTTON && worth_doing(pressed)) {
-    // Its sound now, as soon as it is noticed: setup() was waiting in the
-    // panel's refresh. The update it asked for follows silently.
-    play_press_sound(pressed);
-    pending_button = pressed;
-    ms = 500;  // come straight back for the update the press asked for
-  } else if (pressed != NO_BUTTON) {
-    LOG.printf("[button] %s: one screen in the deck, nothing to change\n", BUTTON_NAME[pressed]);
+  for (gpio_num_t pin : BUTTONS) detachInterrupt(pin);
+  log_presses();
+  // Presses not taken by the update (made during the panel's refresh, or
+  // after a failure): their sound now, as soon as they are noticed (setup()
+  // was waiting in the refresh), and one more update for them together.
+  sound_new_presses();
+  const Presses more = take_presses();
+  add_presses(pending, more);
+  if ((more.steps || more.refresh) && worth_doing(pending)) {
+    ms = 500;  // come straight back for the update the presses asked for
+  } else if (more.steps || more.refresh) {
+    LOG.println("[button] presses while awake change nothing");
+    pending = {0, false};
   }
   wake_due_ms = rtc_now_ms() + ms;
-  for (gpio_num_t pin : BUTTONS) {
-    detachInterrupt(pin);
+  for (gpio_num_t pin : BUTTONS)
     if (digitalRead(pin) == LOW) LOG.printf("[button] GPIO%d is low, not waking on it\n", pin);
-  }
   LOG.printf("[glance] deep sleep %lu ms\n", ms);
   LOG.flush();
   if (WiFi.getMode() != WIFI_OFF) {
@@ -685,26 +799,28 @@ void setup() {
   }
   const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
   watch_buttons();
-  Button button = pending_button;
-  pending_button = NO_BUTTON;
-  bool pressed_now = false;  // woken by a press that has something to do: it gets its sound
+  Presses want = pending;  // carried over: presses during the last update, or a failed one's
+  pending = {0, false};
+  Button woke = NO_BUTTON;  // a press that woke us and has something to do: it gets its sound
   if (cause == ESP_SLEEP_WAKEUP_EXT1) {
     const uint64_t pins = esp_sleep_get_ext1_wakeup_status();
     for (int i = 0; i < NUM_BUTTONS; i++)
-      if (pins & (1ULL << BUTTONS[i])) button = BUTTON_ACTION[i];
-    LOG.printf("\n[glance] button wake: %s\n", BUTTON_NAME[button]);
-    if (!worth_doing(button)) {
+      if (pins & (1ULL << BUTTONS[i])) woke = BUTTON_ACTION[i];
+    LOG.printf("\n[glance] button wake: %s\n", BUTTON_NAME[woke]);
+    add_press(want, woke);
+    if (!worth_doing(want)) {
       // A white button on a deck of one: nothing to change, so no radio and
       // no panel. Back to sleep until the planned wake.
       const int64_t left = wake_due_ms - rtc_now_ms();
-      LOG.printf("[button] one screen in the deck, nothing to change; %lld ms to the planned wake\n", (long long)left);
+      LOG.printf("[button] nothing to change; %lld ms to the planned wake\n", (long long)left);
+      want = {0, false};
       if (left > 1000) deep_sleep(left);
-      button = NO_BUTTON;  // the planned wake is due anyway: a normal update
+      woke = NO_BUTTON;  // the planned wake is due anyway: a normal update
     }
-    pressed_now = button != NO_BUTTON;
   } else {
-    LOG.printf("\n[glance] %s%s%s\n", cause == ESP_SLEEP_WAKEUP_TIMER ? "timer wake" : "power on / reset",
-               button != NO_BUTTON ? ", for a press: " : "", button != NO_BUTTON ? BUTTON_NAME[button] : "");
+    LOG.printf("\n[glance] %s", cause == ESP_SLEEP_WAKEUP_TIMER ? "timer wake" : "power on / reset");
+    if (want.steps || want.refresh) LOG.printf(", for presses: %+d screens%s", want.steps, want.refresh ? ", fresh data" : "");
+    LOG.println();
   }
   if (!load_settings()) {
     // Nothing to connect to: no radio, no panel. Look again in an hour (or
@@ -720,38 +836,36 @@ void setup() {
   }
   // After the battery reading (nothing else drawing current while it is read),
   // before the panel and the radio start.
-  if (pressed_now) play_press_sound(button);
+  if (woke != NO_BUTTON) play_press_sound(woke);
   epaper.begin();
   start_wifi();
   epaper.initGrayMode(GRAY_LEVEL4);
 
   Fetch fetch;
   if (connect_wifi()) {
-    fetch = fetch_and_draw(battery_mv, button);
-    if (fetch.no_change && offline_mark_shown) {
-      // Back online, but the press changes nothing (the deck shrank to one
-      // screen since the last update) and the offline mark is still up, though
-      // the server answered: fetch the image as a timed wake would, to replace it.
-      LOG.println("[glance] offline mark up but nothing changed: fetching the image to replace it");
-      button = NO_BUTTON;  // the server answered the press: a failed fetch now doesn't carry it
-      fetch = fetch_and_draw(battery_mv, NO_BUTTON);
+    // Presses while connecting join this update.
+    sound_new_presses();
+    add_presses(want, take_presses());
+    fetch = fetch_and_draw(battery_mv, deck_id, moved(position, want.steps), want.refresh);
+    // Presses during the download: ask again, over the same connection, for
+    // the screen they lead to from the one just fetched, rather than draw one
+    // that is already behind. A few times at most; later ones wait for the
+    // update after this one.
+    for (int again = 0; fetch.ok && again < MAX_FETCHES_AGAIN; again++) {
+      sound_new_presses();
+      const Presses more = take_presses();
+      add_presses(want, more);  // for a retry if this fails: from the screen showing
+      if (!worth_doing(more, fetch.deck_size)) break;
+      LOG.println("[button] pressed during the download: asking again");
+      fetch = fetch_and_draw(battery_mv, fetch.deck, moved(fetch.position, more.steps, fetch.deck_size),
+                             more.refresh);
     }
   }
-  if (fetch.no_change) {
-    // Nothing to draw: the panel keeps its image. Sleep as the server said.
-    if (failures) LOG.printf("[glance] back online after %lu failed updates\n", (unsigned long)failures);
-    failures = 0;
-    WiFi.disconnect(true);
-    WiFi.mode(WIFI_OFF);
-    panel_off();
-    deep_sleep(sleep_ms_after(fetch));
-  }
   if (!fetch.ok) {
-    // A press that didn't get through still wants doing: the retry is a timer
-    // wake, so carry it over. Not a screen step the server already made (it
-    // answered, then the download failed): that would step twice. The retry
-    // shows the new screen anyway.
-    if (button == REFRESH || (button != NO_BUTTON && !fetch.answered)) pending_button = button;
+    // Presses that didn't get through still want doing: the retry is a timer
+    // wake, so carry them over. They lead from the screen still showing,
+    // whatever the server answered, so a retry can't step twice.
+    if (worth_doing(want)) add_presses(pending, want);
     failures++;
     const int retry_s = retry_sleep_s();
     LOG.printf("[glance] update failed (%lu in a row), retrying in %d s\n", (unsigned long)failures, retry_s);
@@ -762,7 +876,7 @@ void setup() {
     // A press heard its sound and waits for the screen to change, so a failed
     // one shows the offline mark at once; otherwise from the third failure in
     // a row. Once per outage: it stays up until a full refresh replaces it.
-    if (!offline_mark_shown && (button != NO_BUTTON || failures >= OFFLINE_MARK_AFTER)) {
+    if (!offline_mark_shown && (worth_doing(want) || failures >= OFFLINE_MARK_AFTER)) {
       show_offline_mark();  // ends with the panel asleep
       offline_mark_shown = true;
     } else {
@@ -773,6 +887,10 @@ void setup() {
   if (failures) LOG.printf("[glance] back online after %lu failed updates\n", (unsigned long)failures);
   failures = 0;
   offline_mark_shown = false;  // the full refresh below replaces the mark
+  // The screen the panel is about to show: asked for at the next wake.
+  memcpy(deck_id, fetch.deck, sizeof(deck_id));
+  position = fetch.position;
+  deck_size = fetch.deck_size;
 
   // Wi-Fi is only needed for the download: switch it off for the ~6 s refresh.
   WiFi.disconnect(true);
