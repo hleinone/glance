@@ -14,6 +14,8 @@
 #   --server-only      only install or update the server
 #   --device-only      only flash the device
 #   --reconfigure      ask everything again (the server's widgets too)
+#   --config FILE      put this config.local.toml on the Pi instead of asking
+#                      for the widgets (one you already have, say)
 #   --version vX.Y.Z   a given release instead of the latest
 #   --port PATH        the device's serial port, if it isn't found
 #
@@ -32,12 +34,13 @@ main() {
   CONF=$CONF_DIR/install.conf
   PASSWORD_FILE=$CONF_DIR/wifi-password
 
-  do_server=1 do_device=1 reconfigure="" version=${GLANCE_VERSION:-} serial_port=""
+  do_server=1 do_device=1 reconfigure="" config_file="" version=${GLANCE_VERSION:-} serial_port=""
   while [ $# -gt 0 ]; do
     case $1 in
       --server-only) do_device="" ;;
       --device-only) do_server="" ;;
       --reconfigure) reconfigure=1 ;;
+      --config) [ $# -ge 2 ] || die "--config needs a file, e.g. ~/glance/glance-server/config.local.toml"; config_file=$2; shift ;;
       --version) [ $# -ge 2 ] || die "--version needs a release, e.g. v1.0.0"; version=$2; shift ;;
       --port) [ $# -ge 2 ] || die "--port needs a path, e.g. /dev/ttyUSB0"; serial_port=$2; shift ;;
       -h|--help) usage; return 0 ;;
@@ -46,6 +49,11 @@ main() {
     shift
   done
   [ -n "$do_server$do_device" ] || die "--server-only and --device-only together leave nothing to do"
+  if [ -n "$config_file" ]; then
+    [ -n "$do_server" ] || die "--config is for the server, and --device-only leaves it out"
+    [ -f "$config_file" ] && [ -r "$config_file" ] || die "can't read the config $config_file"
+    [ -s "$config_file" ] || die "the config $config_file is empty"
+  fi
   [ -r /dev/tty ] || die "needs a terminal to ask its questions"
   for tool in curl tar; do need "$tool"; done
   [ -z "$do_server" ] || need ssh
@@ -88,6 +96,8 @@ the reTerminal E1001 over USB.
   --server-only      only install or update the server
   --device-only      only flash the device
   --reconfigure      ask everything again (the server's widgets too)
+  --config FILE      put this config.local.toml on the Pi instead of asking
+                     for the widgets (one you already have, say)
   --version vX.Y.Z   a given release instead of the latest
   --port PATH        the device's serial port, if it isn't found
 USAGE
@@ -201,10 +211,18 @@ install_server() {
   say "Preparing (a minute or two on a Pi 1)..."
   pi_ssh "$PI" 'bash glance-server.new/deploy/install-on-pi.sh prepare' || die "preparing the server failed (see above)"
 
-  setup_args=""
-  [ -z "$reconfigure" ] || setup_args=" --reconfigure"
-  pi_ssh -t "$PI" "cd glance-server.new && .venv/bin/python -m glance setup$setup_args" </dev/tty ||
-    die "the server's setup stopped; nothing was changed on the Pi"
+  if [ -n "$config_file" ]; then
+    # In the new copy, where `prepare` has put the running one's: this
+    # replaces it, and `activate` tries it before anything running changes.
+    say "Using your config $config_file..."
+    pi_ssh "$PI" 'umask 077 && cat >glance-server.new/config.local.toml' <"$config_file" ||
+      die "couldn't copy $config_file to the Pi"
+  else
+    setup_args=""
+    [ -z "$reconfigure" ] || setup_args=" --reconfigure"
+    pi_ssh -t "$PI" "cd glance-server.new && .venv/bin/python -m glance setup$setup_args" </dev/tty ||
+      die "the server's setup stopped; nothing was changed on the Pi"
+  fi
 
   say "Starting it (the running server, if any, is kept if the new one fails)..."
   pi_ssh "$PI" 'bash glance-server.new/deploy/install-on-pi.sh activate' ||
