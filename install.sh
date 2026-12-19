@@ -51,7 +51,7 @@ main() {
   [ -n "$do_server$do_device" ] || die "--server-only and --device-only together leave nothing to do"
   if [ -n "$config_file" ]; then
     [ -n "$do_server" ] || die "--config is for the server, and --device-only leaves it out"
-    [ -f "$config_file" ] && [ -r "$config_file" ] || die "can't read the config $config_file"
+    { [ -f "$config_file" ] && [ -r "$config_file" ]; } || die "can't read the config $config_file"
     [ -s "$config_file" ] || die "the config $config_file is empty"
   fi
   [ -r /dev/tty ] || die "needs a terminal to ask its questions"
