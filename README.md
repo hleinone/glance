@@ -115,7 +115,9 @@ Your answers are kept in `~/.config/glance/` (the Wi-Fi password readable
 only by you). Run the same command again to update both to the latest
 release: it asks nothing it already knows. Options go after `sh -s --`:
 `--server-only`, `--device-only`, `--reconfigure` (ask everything again,
-the widgets too), `--version v1.0.0`, `--port /dev/ttyUSB0`.
+the widgets too), `--config path/to/config.local.toml` (put a config you
+already have on the Pi instead of asking for the widgets), `--version v1.0.0`,
+`--port /dev/ttyUSB0`.
 
 An update that doesn't start leaves the running version in place: the new
 server is tried before the old one is stopped, and if it doesn't stay up the
