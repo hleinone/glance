@@ -28,6 +28,7 @@
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
+#include <driver/gpio.h>
 #include <driver/rtc_io.h>
 #include <esp_partition.h>
 #include <esp_sleep.h>
@@ -44,6 +45,13 @@
 #ifndef EPAPER_ENABLE
 #error "Seeed_GFX setup not selected: build with -DBOARD_SCREEN_COMBO=520 (see platformio.ini)"
 #endif
+
+// The library's panel sequences are macros that wait for the panel through
+// CHECK_BUSY: a loop that keeps the chip awake. The sequences used in this
+// file wait in light sleep instead (see wait_panel).
+#undef CHECK_BUSY
+static void wait_panel();
+#define CHECK_BUSY() wait_panel()
 
 // Logs go to UART1 (GPIO43 TX / GPIO44 RX), which the reTerminal's on-board
 // USB-to-serial bridge exposes on the USB-C port.
@@ -100,6 +108,13 @@ static constexpr uint64_t AWAKE_LIMIT_US = 90ULL * 1000 * 1000;
 // that hangs in the refresh would otherwise get the shortest retry every time
 // (90 s awake, 30 s asleep, for ever).
 RTC_DATA_ATTR static uint32_t awake_limit_hits = 0;
+// Waiting for the panel in light sleep: the longest single sleep, so a missed
+// wake-up costs little and the awake limit gets its turn, and how long one
+// wait may use light sleep at all. The refresh takes ~6 s; a panel still busy
+// after this long is not answering, and the wait goes on awake, until the
+// awake limit ends it.
+static constexpr uint32_t LIGHT_SLEEP_MAX_MS = 1000;
+static constexpr uint32_t LIGHT_SLEEP_WAIT_MS = 15000;
 // A battery reading below this means the cell is empty (the server's curve
 // calls 3270 mV 0 %). Wi-Fi and a panel refresh would only pull it lower, so
 // the device skips the update and looks again later; on the charger the
@@ -575,6 +590,18 @@ static void show_offline_mark() {
   LOG.printf("[epd] offline mark drawn in %lu ms\n", millis() - start);
 }
 
+// Full 4-grey refresh from the frame buffer: the library's update(), step for
+// step, written out here so that its wait for the panel is ours (wait_panel).
+// The library's own wake() and sleep() still wait awake; those waits are short.
+static void refresh_panel() {
+  const auto *fb = static_cast<const uint8_t *>(epaper.getPointer());
+  epaper.wake();
+  EPD_SET_WINDOW(0, 0, (WIDTH - 1), (HEIGHT - 1));
+  EPD_PUSH_NEW_GRAY_COLORS(WIDTH, HEIGHT, fb);
+  EPD_UPDATE_GRAY();
+  epaper.sleep();
+}
+
 // Power the panel down when there is nothing to draw. begin() switches the
 // panel's power on, and the library switches it off only at the end of a
 // refresh, so after a failed update it would stay powered through the sleep
@@ -681,6 +708,78 @@ static void sound_new_presses() {
   if (b == REFRESH || deck_size > 1) play_press_sound(b);
 }
 
+// --- waiting for the panel -----------------------------------------------------------
+
+static uint32_t light_slept_ms = 0;  // in this update, for the log
+static esp_err_t light_sleep_error = ESP_OK;
+
+// One light sleep, until the panel is ready (BUSY high), a button changes or
+// LIGHT_SLEEP_MAX_MS is over. Memory, pin levels and millis() carry on.
+//
+// Light sleep can wake on a pin's level but not on an edge, and a pin has one
+// setting for both its wake-up and its interrupt. So for the sleep each button
+// swaps its interrupt for a wake-up on the level it doesn't have now (`down`,
+// as last counted: a change just before the sleep ends it at once), and gets
+// the interrupt back after it. The change that woke us is counted by calling
+// the handler; if the interrupt sees the same edge, that is bounce to it.
+static void light_sleep() {
+  bool was_down[NUM_BUTTONS];
+  bool bouncing = false;
+  portENTER_CRITICAL(&presses_mux);
+  const int64_t now = esp_timer_get_time();
+  for (int i = 0; i < NUM_BUTTONS; i++) {
+    was_down[i] = down[i];
+    bouncing = bouncing || now - last_edge_us[i] < DEBOUNCE_US;
+  }
+  portEXIT_CRITICAL(&presses_mux);
+  if (bouncing) return;  // stay awake for the interrupts until the contact settles
+
+  LOG.flush();  // the UART stops in light sleep
+  // Pins keep their level in light sleep in this Arduino core; other builds of
+  // ESP-IDF let them float unless told not to, which would reset the panel.
+  for (int pin : {TFT_RST, TFT_CS, TFT_DC, TFT_SCLK, TFT_MOSI, (int)PIN_BUZZER, PIN_BATTERY_EN, PIN_LOG_TX})
+    gpio_sleep_sel_dis((gpio_num_t)pin);
+  for (int i = 0; i < NUM_BUTTONS; i++) {
+    gpio_intr_disable(BUTTONS[i]);
+    gpio_wakeup_enable(BUTTONS[i], was_down[i] ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL);
+  }
+  gpio_wakeup_enable((gpio_num_t)TFT_BUSY, GPIO_INTR_HIGH_LEVEL);
+  esp_sleep_enable_gpio_wakeup();
+  esp_sleep_enable_timer_wakeup(LIGHT_SLEEP_MAX_MS * 1000ULL);
+  const int64_t start = esp_timer_get_time();
+  const esp_err_t err = esp_light_sleep_start();
+  if (err == ESP_OK) light_slept_ms += (esp_timer_get_time() - start) / 1000;
+  else light_sleep_error = err;
+
+  // Leave nothing behind for the deep sleep to come: it sets its own wake-ups.
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+  gpio_wakeup_disable((gpio_num_t)TFT_BUSY);
+  gpio_set_intr_type((gpio_num_t)TFT_BUSY, GPIO_INTR_DISABLE);
+  for (int i = 0; i < NUM_BUTTONS; i++) {
+    gpio_wakeup_disable(BUTTONS[i]);
+    gpio_set_intr_type(BUTTONS[i], GPIO_INTR_ANYEDGE);
+    gpio_intr_enable(BUTTONS[i]);
+    // After the interrupt is back, so no edge falls between the two.
+    portENTER_CRITICAL(&presses_mux);
+    const bool counted_down = down[i];
+    portEXIT_CRITICAL(&presses_mux);
+    if ((digitalRead(BUTTONS[i]) == LOW) != counted_down) on_button_edge((void *)(intptr_t)i);
+  }
+}
+
+// Wait until the panel is ready, in light sleep: the chip has nothing else to
+// do, with Wi-Fi off by now. The library's CHECK_BUSY otherwise: a look every
+// 10 ms, the first after 10 ms, and no timeout (the awake limit is that). The
+// 10 ms awake after each sleep also let the awake limit's callback run.
+static void wait_panel() {
+  const uint32_t start = millis();
+  while (true) {
+    delay(10);
+    if (digitalRead(TFT_BUSY)) return;
+    if (millis() - start < LIGHT_SLEEP_WAIT_MS) light_sleep();
+  }
+}
+
 static void log_presses() {
   for (int i = 0; i < NUM_BUTTONS; i++)
     if (edges[i]) LOG.printf("[button] GPIO%d: %lu edges, %lu presses while awake\n", BUTTONS[i],
@@ -723,6 +822,7 @@ static void on_awake_limit(void *) {
   LOG.println("[glance] still awake at the limit: giving up on this update");
   LOG.flush();
   wake_due_ms = rtc_now_ms() + retry_s * 1000LL;
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);  // any left by an unfinished light sleep
   esp_sleep_enable_timer_wakeup(uint64_t(retry_s) * 1000000ULL);
   wake_on_buttons();
   buzzer_hold_for_sleep();
@@ -896,8 +996,10 @@ void setup() {
   WiFi.disconnect(true);
   WiFi.mode(WIFI_OFF);
   const uint32_t refresh_start = millis();
-  epaper.update();  // full 4-grey refresh; wakes and re-sleeps the panel itself
-  LOG.printf("[epd] refreshed in %lu ms; awake %lu ms in all\n", millis() - refresh_start, millis() - boot);
+  refresh_panel();  // full 4-grey refresh; wakes and re-sleeps the panel itself
+  LOG.printf("[epd] refreshed in %lu ms, %lu ms of it in light sleep; %lu ms since boot\n",
+             millis() - refresh_start, (unsigned long)light_slept_ms, millis() - boot);
+  if (light_sleep_error != ESP_OK) LOG.printf("[epd] a light sleep failed: %s\n", esp_err_to_name(light_sleep_error));
   deep_sleep(sleep_ms_after(fetch));
 }
 

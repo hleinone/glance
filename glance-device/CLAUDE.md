@@ -24,7 +24,7 @@ mise tasks here: `mise run build`, `mise run upload` (reTerminal on USB-C; it wo
 
 ## Drawing
 
-Seeed_GFX (Seeed's TFT_eSPI fork), selected with `-DBOARD_SCREEN_COMBO=520`. Four greys come with `epaper.initGrayMode(GRAY_LEVEL4)`: a 4-bit frame buffer, `TFT_GRAY_0` (black) to `TFT_GRAY_3` (white). `epaper.update()` is a full refresh and wakes and sleeps the panel itself.
+Seeed_GFX (Seeed's TFT_eSPI fork), selected with `-DBOARD_SCREEN_COMBO=520`. Four greys come with `epaper.initGrayMode(GRAY_LEVEL4)`: a 4-bit frame buffer, `TFT_GRAY_0` (black) to `TFT_GRAY_3` (white). A full refresh is `refresh_panel()`: the library's `epaper.update()` step for step, written out in `main.cpp` so that its wait for the panel is ours (below); raising the library's version means comparing the two again.
 
 The server's `.g2` (2 bits per pixel, first pixel in the top bits, 0 = black) is unpacked straight into that buffer (2 pixels per byte, left pixel in the high nibble) as it downloads. Decoding a PNG took 2.2 s; this takes 0.2 s including the download.
 
@@ -32,7 +32,13 @@ Panel power: `begin()` switches the panel on, and the library switches it off on
 
 ## An update, and what it costs
 
-Wi-Fi 1.9 s (WPA2 and DHCP; the remembered channel and BSSID barely help), download 0.2 s, the full 4-grey refresh 6.2 s (the panel's time; the chip only waits), about 8.7 s awake in all. Wi-Fi is off during the refresh. Afterwards the device sleeps for `X-Glance-Sleep` less the time since the answer arrived, and wakes on time to the second.
+Wi-Fi 1.9 s (WPA2 and DHCP; the remembered channel and BSSID barely help), download 0.2 s, the full 4-grey refresh 6.2 s (the panel's time; the chip only waits), about 8.7 s in all. Wi-Fi is off during the refresh. Afterwards the device sleeps for `X-Glance-Sleep` less the time since the answer arrived, and wakes on time to the second.
+
+**Light sleep while the panel works** (2026-12-29, to save battery without fewer wakes; how much is not measured). `main.cpp` replaces the library's `CHECK_BUSY` (a loop with `delay(10)`) for the sequences it runs itself with `wait_panel()`, which light-sleeps until BUSY goes high, a button changes, or 1 s is over. The library's own `wake()` and `sleep()` still wait awake. The log says how much of each refresh was light sleep. What it has to respect:
+
+- A pin has one setting for its wake-up and its interrupt, and light sleep wakes only on levels. Left on a level with its interrupt on, a button would call the handler without end. So the buttons' edge interrupts are swapped for level wake-ups around each sleep, and the change that woke the chip is counted by calling the handler afterwards. For 50 ms after an edge it stays awake, for the bounce.
+- The awake limit's timer doesn't wake the chip from light sleep, hence the 1 s at most per sleep. A wait longer than 15 s goes on awake, as the library's would.
+- Its wake-up sources are cleared after each sleep, or the deep sleep would inherit them.
 
 The battery is read before Wi-Fi starts, since the radio makes the voltage sag (8 samples), and sent with every request.
 
@@ -64,7 +70,7 @@ Partial refresh works only in 1-bit mode (`deinitGrayMode()`). `push_mark()` run
 - Failed updates (Wi-Fi or server) are counted in RTC memory. Retries back off 30 s, then 1, 2, 5, 10 and 15 minutes, and return to normal on the first success. A button press retries at once. A failed attempt costs about 2 s awake, plus 1 s to power the panel down, with the server given by its IP; by its `.local` name, a lookup nobody answers adds its own wait (not measured; lwIP's retries suggest several seconds).
 - Timeouts: Wi-Fi 10 s (after 5 s at the remembered access point), HTTP connect 4 s (looking up a `.local` name comes before it and isn't covered by it), HTTP 10 s. The HTTP client's 10 s limits each wait for more of the headers, not the whole of them: a server sending its headers a byte every 4 s held the device until the awake limit ended it. Once the headers are in, the image must arrive within what is left of 10 s from the start of the request, looking up the name and connecting included.
 - `X-Glance-Sleep` is capped at 25 hours (`MAX_SLEEP_S`). After two sleeps of 10 s or less in a row the device sleeps 60 s instead: a server fault answering "1 s" each time would refresh the panel until the battery was flat.
-- Awake limit: a one-shot timer started first thing in `setup()` (90 s; the worst normal update is under a minute) forces deep sleep with the backoff, counting its own hits in a row. Without it, anything that never returns keeps the device awake, and the display library waits for the panel's BUSY line with no timeout. Its callback runs in the esp_timer task beside the stuck `setup()`, so it only sets the wake-ups and sleeps.
+- Awake limit: a one-shot timer started first thing in `setup()` (90 s; the worst normal update is under a minute) forces deep sleep with the backoff, counting its own hits in a row. Without it, anything that never returns keeps the device awake, and the waits for the panel's BUSY line (the library's and `wait_panel()`) have no timeout. Its callback runs in the esp_timer task beside the stuck `setup()`, so it only sets the wake-ups and sleeps.
 - Empty battery: a reading under 3300 mV (and over 0) skips the update before the panel and radio are powered, and looks again in 15 minutes. The threshold is a guess from the server's curve; whether the board protects the cell itself is unknown.
 - If the frame buffer wasn't allocated, the update counts as failed.
 - To try these paths again after a change: a throwaway server that answers as needed (on the server's port with the real service stopped, or anywhere else with a test build whose `GLANCE_URL` points at it, which leaves the real service running), slow headers for the awake limit, a short or a too-long `X-Glance-Sleep`, `X-Glance-Deck-Size: 1`, a missing or malformed `X-Glance-Deck`; nothing listening, for a press whose first attempt fails; and a test build with the threshold raised for the empty battery. Watch the serial log on USB.
@@ -76,6 +82,7 @@ Partial refresh works only in 1-bit mode (`deinitGrayMode()`). `push_mark()` run
 - The server given by its `.local` name, after the server's IP address changes: the device should find it at the new address on its next wake.
 - A `.local` name nobody answers (the server off): how long the lookup holds the device awake.
 - The device keeping its screen (2026-12-18): compiled by CI, not yet run. To see on the device: a white press steps; two quick presses of the same white button (inside a second) go two screens on in one update with no screen between; a press during the download asks again ("asking again" in the log); a press during the refresh gets one update after it with the count of all presses then; next and prev that cancel out change nothing; a deck switch starts over; a press whose image failed after the server answered retries to the same screen, not one further; a server answering without `X-Glance-Deck` (the old server) leaves the white buttons doing nothing. And the press counting: the "edges, presses" log lines for single taps, long holds and fast double taps (bounce counted as a second press would show there), and presses during the refresh.
+- Light sleep during the refresh (2026-12-29): compiled by CI, not yet run. To see on the device: "refreshed in … ms, … ms of it in light sleep" with the refresh still about 6.2 s and most of it slept, no "a light sleep failed"; the image as clean as before; one press, two quick presses and a long hold during the refresh counted right ("edges, presses"; edges are fewer than before) and followed by one update; the offline mark, which waits the same way; the next timed wake still on time. The gain shows in the discharge log (`cache/battery.csv` on the Pi), against about a month per charge before.
 - A frame buffer that wasn't allocated (it needs a test build).
 - The awake limit's sleep with the buzzer hold.
 - The deep-sleep current with GPIO45 held low: GL-9's logged discharge is what would show a drain.
